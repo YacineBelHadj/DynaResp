@@ -6,8 +6,13 @@ dist/
 wheels/
 *.egg-info
 
+# Local secrets and environment overrides
+.env
+.env.*
+!.env.example
+
 # Virtual environments
-.venv
+.venv/
 
 # Test and analysis output
 .coverage
@@ -16,6 +21,9 @@ htmlcov/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Generated documentation
+site/
 
 # Local marimo state and generated layouts
 examples/__marimo__/
