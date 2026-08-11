@@ -1,5 +1,5 @@
-"""Linear structural simulation."""
+"""Single-simulation results and linear time-domain solvers."""
 
-from .solver import Response
+from .engine import SimulationResult, TimeGrid, simulate
 
-__all__ = ["Response"]
+__all__ = ["SimulationResult", "TimeGrid", "simulate"]

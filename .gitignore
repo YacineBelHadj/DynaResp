@@ -24,7 +24,4 @@ htmlcov/
 
 # Generated documentation
 site/
-
-# Local marimo state and generated layouts
-examples/__marimo__/
-examples/layouts/
+.cache/

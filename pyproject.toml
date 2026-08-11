@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dynaresp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Structural-dynamics simulation and synthetic-data generation"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -31,7 +31,25 @@ classifiers = [
 dependencies = [
   "numpy>=1.26",
   "scipy>=1.12",
+  "zarr>=3.1",
 ]
+
+[project.optional-dependencies]
+analysis = [
+  "pandas>=2.2",
+  "xarray>=2024.1",
+]
+torch = [
+  "torch>=2.3",
+]
+
+[project.urls]
+Homepage = "https://github.com/YacineBelHadj/DynaResp"
+Documentation = "https://yacinebelhadj.github.io/DynaResp/"
+Repository = "https://github.com/YacineBelHadj/DynaResp"
+Issues = "https://github.com/YacineBelHadj/DynaResp/issues"
+Changelog = "https://github.com/YacineBelHadj/DynaResp/blob/main/CHANGELOG.md"
+
 [dependency-groups]
 dev = [
   "commitizen>=4.16.5",
@@ -43,11 +61,14 @@ dev = [
   "twine>=5.1",
 ]
 docs = [
+  "ipykernel>=6.29",
+  "matplotlib>=3.9",
   "mkdocs-material>=9.5",
+  "mkdocs-jupyter>=0.26",
   "mkdocstrings[python]>=0.26",
 ]
 notebooks = [
-  "marimo>=0.16",
+  "ipykernel>=6.29",
   "matplotlib>=3.9",
 ]
 [tool.hatch.build.targets.wheel]
@@ -60,13 +81,10 @@ include = [
   "/docs",
   "/examples",
   "/README.md",
+  "/CHANGELOG.md",
   "/LICENSE",
   "/mkdocs.yml",
   "/pyproject.toml",
-]
-exclude = [
-  "/examples/__marimo__",
-  "/examples/layouts",
 ]
 [tool.ruff]
 target-version = "py311"
@@ -89,6 +107,10 @@ warn_unreachable = false
 
 [[tool.mypy.overrides]]
 module = ["scipy.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["pandas.*", "torch.*", "xarray.*", "zarr.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

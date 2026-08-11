@@ -1,0 +1,133 @@
+site_name: DynaResp
+site_description: Reproducible structural-dynamics simulation and dataset generation
+site_author: Yacine Bel-Hadj
+site_url: https://yacinebelhadj.github.io/DynaResp/
+
+repo_name: YacineBelHadj/DynaResp
+repo_url: https://github.com/YacineBelHadj/DynaResp
+edit_uri: edit/main/docs/
+
+docs_dir: docs
+site_dir: site
+
+theme:
+  name: material
+  language: en
+  icon:
+    logo: material/waves
+    repo: fontawesome/brands/github
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+nav:
+  - Home: index.md
+  - Start here:
+      - Installation: installation.md
+      - Quickstart: getting-started.md
+      - Core concepts: concepts.md
+  - User guide:
+      - MDOF systems: guides/mdof.md
+      - Beams: guides/beam.md
+      - Loads: guides/excitation.md
+      - Sensors: guides/sensors.md
+      - Simulation results: guides/simulation.md
+      - Dataset generation: guides/studies.md
+      - Configuration and factories: guides/configuration.md
+  - Data and reproducibility:
+      - Dataset schema: guides/schema.md
+      - Reproducibility: guides/reproducibility.md
+      - Physical scope: physical-scope.md
+  - Tutorials:
+      - Executable workflow: notebooks/shm-excitation.ipynb
+  - API reference:
+      - Systems: api/models.md
+      - Loads: api/excitation.md
+      - Sensors: api/sensors.md
+      - Simulation: api/simulation.md
+      - Datasets: api/studies.md
+      - Distributions: api/distributions.md
+      - Construction: api/factory.md
+  - Project:
+      - Development: development.md
+
+plugins:
+  - search
+  - mkdocs-jupyter:
+      execute: true
+      allow_errors: false
+      kernel_name: python3
+      include_source: true
+  - mkdocstrings:
+      handlers:
+        python:
+          paths:
+            - src
+          options:
+            docstring_style: google
+            members_order: source
+            show_root_heading: true
+            show_root_full_path: false
+            show_source: true
+            merge_init_into_class: true
+            separate_signature: true
+            signature_crossrefs: true
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - footnotes
+  - md_in_html
+  - tables
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - toc:
+      permalink: true
+
+extra_css:
+  - stylesheets/extra.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/YacineBelHadj/DynaResp
+      name: DynaResp on GitHub
+
+copyright: Copyright &copy; 2026 Yacine Bel-Hadj
