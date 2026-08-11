@@ -25,3 +25,5 @@ htmlcov/
 # Generated documentation
 site/
 .cache/
+.notebook-output/
+__marimo__/

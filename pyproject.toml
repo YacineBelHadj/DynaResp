@@ -69,7 +69,11 @@ docs = [
 ]
 notebooks = [
   "ipykernel>=6.29",
+  "marimo>=0.23.16,<0.24",
   "matplotlib>=3.9",
+  "nbconvert>=7.16",
+  "pandas>=2.2",
+  "xarray>=2024.1",
 ]
 [tool.hatch.build.targets.wheel]
 packages = ["src/dynaresp"]

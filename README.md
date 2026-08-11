@@ -202,13 +202,18 @@ Pages workflow builds both Markdown pages and the notebook online.
 
 ## Tutorial notebooks
 
-The [notebook tutorial series](examples/notebooks/README.md) introduces the
-package in four small steps:
+The [notebook tutorial series](examples/notebooks/README.md) exercises the
+complete public workflow in six focused steps:
 
-1. [Systems and modes](examples/notebooks/01_systems_and_modes.ipynb)
+[Open the complete interactive tour in Molab](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/main/examples/marimo/dynaresp_explorer.py),
+or use the focused Jupyter notebooks below.
+
+1. [Structural systems and modes](examples/notebooks/01_systems_and_modes.ipynb)
 2. [Loads in space and time](examples/notebooks/02_loads.ipynb)
 3. [Simulation and sensors](examples/notebooks/03_simulation_and_sensors.ipynb)
-4. [Dataset generation](examples/notebooks/04_datasets.ipynb)
+4. [Reproducible datasets and adapters](examples/notebooks/04_datasets.ipynb)
+5. [Configuration and factories](examples/notebooks/05_configuration_and_factories.ipynb)
+6. [BeamDamage benchmark](examples/notebooks/06_beam_damage_benchmark.ipynb)
 
 ```bash
 uv sync --group notebooks

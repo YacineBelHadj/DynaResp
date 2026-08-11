@@ -64,6 +64,8 @@ nav:
       - Reproducibility: guides/reproducibility.md
       - Physical scope: physical-scope.md
   - Tutorials:
+      - Notebook series: notebooks/index.md
+      - Interactive Molab tour: https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/main/examples/marimo/dynaresp_explorer.py
       - Executable workflow: notebooks/shm-excitation.ipynb
   - API reference:
       - Systems: api/models.md
