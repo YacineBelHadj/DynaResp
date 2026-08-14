@@ -32,15 +32,6 @@ jobs:
           --execute examples/notebooks/*.ipynb
           --output-dir /tmp
           --ExecutePreprocessor.timeout=180
-      - run: >-
-          uv run --group notebooks marimo check --strict
-          examples/marimo/dynaresp_explorer.py
-      - run: >-
-          uv run --group notebooks marimo export html
-          examples/marimo/dynaresp_explorer.py
-          --no-sandbox
-          --no-include-code
-          --output /tmp/dynaresp-explorer.html
       - run: uv run --group docs mkdocs build --strict
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -7,47 +7,53 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from dynaresp import (
-    Choice,
-    DatasetRecipe,
-    LogUniform,
-    Normal,
-    StructuralDataset,
-    Uniform,
-    loads,
-    sensors,
-    systems,
-)
+from dynaresp import StructuralDataset, Trial, generate_dataset, loads, sensors, systems
 from dynaresp.datasets import BeamDamage
 from dynaresp.datasets.core import _import_zarr
-from dynaresp.distributions import describe_variable, sample_variable
 
 
-def recipe() -> DatasetRecipe:
-    return DatasetRecipe(
-        system=systems.ShearBuilding(
-            masses=[1000.0, 900.0],
-            stiffnesses=[1.0e6, 8.0e5],
-        ),
-        load=loads.WhiteNoise(dof=0, rms=10.0),
+def build_system(trial: Trial) -> systems.ShearBuilding:
+    masses = trial.record("masses", trial.rng.uniform(800.0, 1200.0, size=2))
+    damping_ratio = trial.suggest_categorical("damping_ratio", [0.01, 0.02])
+    return systems.ShearBuilding(
+        masses=np.asarray(masses),
+        stiffnesses=[1.0e6, 8.0e5],
+        damping_ratio=damping_ratio,
+    )
+
+
+def build_load(trial: Trial) -> loads.WhiteNoise:
+    rms = trial.suggest_float("load_rms", 5.0, 20.0, log=True)
+    return loads.WhiteNoise(position=0, rms=rms)
+
+
+def make_dataset(
+    *,
+    n_samples: int,
+    seed: int | None = None,
+    workers: int = 1,
+    output: Path | None = None,
+) -> StructuralDataset:
+    return generate_dataset(
+        n_samples=n_samples,
+        system_builder=build_system,
+        load_builder=build_load,
         sensors=[
             sensors.Accelerometer(
                 position=0,
                 noise=sensors.GaussianNoise(snr_db=30.0),
             )
         ],
-        vary={
-            "masses": Uniform(800.0, 1200.0),
-            "damping_ratio": Choice([0.01, 0.02]),
-            "load.rms": LogUniform(5.0, 20.0),
-        },
-        duration=0.5,
-        sampling_rate=40.0,
+        time=np.arange(20, dtype=np.float64) / 40.0,
+        positions=np.asarray([0.0, 1.0]),
+        output=output,
+        seed=seed,
+        workers=workers,
     )
 
 
 def test_in_memory_dataset_exposes_complete_structural_sample() -> None:
-    dataset = recipe().generate(n_samples=4, seed=42)
+    dataset = make_dataset(n_samples=4, seed=42)
     sample = dataset[2]
 
     assert len(dataset) == 4
@@ -60,13 +66,14 @@ def test_in_memory_dataset_exposes_complete_structural_sample() -> None:
     assert sample.metadata["index"] == 2
     assert sample.metadata["seed"] != sample.metadata["index"]
     assert dataset.signal.shape == (4, 1, 20)
+    np.testing.assert_array_equal(sample.positions, [0.0, 1.0])
     assert "Storage: memory" in dataset.summary()
     np.testing.assert_array_equal(dataset[-1].signal, dataset[3].signal)
 
 
 def test_generation_is_independent_of_worker_count() -> None:
-    serial = recipe().generate(n_samples=6, seed=123, workers=1)
-    parallel = recipe().generate(n_samples=6, seed=123, workers=2)
+    serial = make_dataset(n_samples=6, seed=123, workers=1)
+    parallel = make_dataset(n_samples=6, seed=123, workers=2)
 
     np.testing.assert_array_equal(serial.signal, parallel.signal)
     for index in range(6):
@@ -78,7 +85,7 @@ def test_generation_is_independent_of_worker_count() -> None:
 
 def test_zarr_generation_is_incremental_lazy_and_reopenable(tmp_path: Path) -> None:
     output = tmp_path / "structural.zarr"
-    generated = recipe().generate(
+    generated = make_dataset(
         n_samples=3,
         output=output,
         seed=7,
@@ -96,55 +103,59 @@ def test_zarr_generation_is_incremental_lazy_and_reopenable(tmp_path: Path) -> N
     )
 
 
-def test_damage_targets_and_recipe_are_saved_with_beam_samples() -> None:
-    beam = systems.CantileverBeam(
-        length=5,
-        material="steel",
-        section=("rectangular", 0.1, 0.02),
-        n_elements=6,
-        n_modes=3,
-    )
-    dataset = beam.generate_dataset(
+def test_damage_targets_and_generation_are_saved_with_beam_samples() -> None:
+    def build_beam(trial: Trial) -> systems.Beam:
+        damaged_element = trial.suggest_int("damaged_element", 0, 5)
+        reduction = trial.suggest_float("stiffness_reduction", 0.05, 0.3)
+        return systems.Beam(
+            length=5,
+            material="steel",
+            section=("rectangular", 0.1, 0.02),
+            n_elements=6,
+            n_modes=3,
+            stiffness_reductions={damaged_element: reduction},
+        )
+
+    dataset = generate_dataset(
         n_samples=2,
-        vary={
-            "damage.position": Uniform(0.5, 4.5),
-            "damage.severity": Uniform(0.05, 0.3),
-        },
-        load=loads.WhiteNoise(position=4.0, rms=20.0),
+        system_builder=build_beam,
+        load_builder=lambda trial: loads.WhiteNoise(position=4.0, rms=20.0),
         sensors=[sensors.Accelerometer(position=2.0)],
-        duration=0.2,
-        sampling_rate=50,
+        time=np.arange(10, dtype=np.float64) / 50.0,
+        positions=np.linspace(0.0, 5.0, 101),
         seed=10,
     )
     sample = dataset[0]
 
-    assert 0.5 <= sample.target["damage_position"] <= 4.5
-    assert 0.05 <= sample.target["damage_severity"] <= 0.3
-    assert sample.metadata["recipe"] == dataset.metadata["recipe"]
+    assert 0 <= sample.target["damaged_element"] <= 5
+    assert 0.05 <= sample.target["stiffness_reduction"] <= 0.3
+    assert sample.metadata["generation"] == dataset.metadata["generation"]
     assert sample.modal["mode_shapes"].shape == (3, 101)
 
 
-def test_distribution_shapes_population_and_reproducibility() -> None:
-    rng = np.random.default_rng(4)
-    assert np.asarray(Uniform(0, 1).sample(rng, (3,))).shape == (3,)
-    assert np.asarray(Normal(0, 1).sample(rng, (2,))).shape == (2,)
-    assert LogUniform(1, 10).sample(np.random.default_rng(1)) > 0
-    selected = Choice([[1, 2], [3, 4]]).sample(np.random.default_rng(2), (2,))
-    assert np.asarray(selected).shape == (2,)
+def test_trial_supports_optuna_style_and_custom_correlated_values() -> None:
+    trial = Trial(np.random.default_rng(4))
+    assert 0.0 <= trial.suggest_float("uniform", 0.0, 1.0) < 1.0
+    assert 1.0 <= trial.suggest_float("log", 1.0, 10.0, log=True) < 10.0
+    assert 2 <= trial.suggest_int("integer", 2, 4) <= 4
+    assert trial.suggest_categorical("choice", [0.01, 0.02]) in {0.01, 0.02}
+    correlated = trial.rng.multivariate_normal([0.0, 0.0], np.eye(2))
+    trial.record("correlated", correlated)
+    np.testing.assert_array_equal(trial.params["correlated"], correlated)
 
 
 @pytest.mark.parametrize(
     "operation",
     [
-        lambda: Uniform(1, 1),
-        lambda: LogUniform(0, 1),
-        lambda: Normal(0, -1),
-        lambda: Choice([]),
-        lambda: recipe().generate(n_samples=0),
-        lambda: recipe().generate(n_samples=1, workers=0),
+        lambda: Trial(np.random.default_rng()).suggest_float("x", 1, 1),
+        lambda: Trial(np.random.default_rng()).suggest_float("x", 0, 1, log=True),
+        lambda: Trial(np.random.default_rng()).suggest_int("x", 2, 1),
+        lambda: Trial(np.random.default_rng()).suggest_categorical("x", []),
+        lambda: make_dataset(n_samples=0),
+        lambda: make_dataset(n_samples=1, workers=0),
     ],
 )
-def test_recipe_and_distributions_validate_inputs(operation: object) -> None:
+def test_trial_and_generation_validate_inputs(operation: object) -> None:
     with pytest.raises((TypeError, ValueError)):
         operation()  # type: ignore[operator]
 
@@ -172,7 +183,7 @@ def test_predefined_beam_damage_validates_split_version_and_generation(
 def test_dataset_indices_and_optional_exports_report_clear_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dataset = recipe().generate(n_samples=1, seed=3)
+    dataset = make_dataset(n_samples=1, seed=3)
     with pytest.raises(IndexError):
         _ = dataset[2]
     with pytest.raises(TypeError):
@@ -233,42 +244,27 @@ def test_dataset_indices_and_optional_exports_report_clear_errors(
         dataset.to_xarray()
 
 
-def test_distribution_adapters_and_descriptions() -> None:
-    class ScipyLike:
-        def rvs(
-            self,
-            *,
-            size: tuple[int, ...] | None,
-            random_state: np.random.Generator,
-        ) -> np.ndarray:
-            return random_state.uniform(size=size)
+def test_trial_validates_and_protects_recorded_parameters() -> None:
+    with pytest.raises(TypeError, match="Generator"):
+        Trial(object())  # type: ignore[arg-type]
 
-    rng = np.random.default_rng(1)
-    assert np.asarray(sample_variable(ScipyLike(), rng, (2,))).shape == (2,)
-    np.testing.assert_array_equal(
-        sample_variable(lambda generator, shape: np.ones(shape), rng, (2,)),
-        [1.0, 1.0],
-    )
-    assert sample_variable(lambda generator: 2.0, rng) == 2.0
-    np.testing.assert_array_equal(sample_variable(3.0, rng, (2,)), [3.0, 3.0])
-    assert describe_variable([1.0, 2.0])["type"] == "choice"
-    assert describe_variable(lambda generator: 1.0)["type"] == "callable"
-    assert describe_variable(2.0) == {"type": "constant", "value": 2.0}
-    assert Uniform(0, 1).to_config()["type"] == "uniform"
-    assert LogUniform(1, 2).to_config()["type"] == "log_uniform"
-    assert Normal(0, 1).to_config()["type"] == "normal"
-    assert Choice([1]).to_config()["type"] == "choice"
-
-    with pytest.raises(ValueError, match="shape"):
-        Choice([[1, 2]]).sample(rng, (3,))
-    with pytest.raises(ValueError, match="shape"):
-        sample_variable(lambda generator: [1, 2], rng, (3,))
+    trial = Trial(np.random.default_rng(1))
+    with pytest.raises(ValueError, match="non-empty"):
+        trial.record("", 1.0)
     with pytest.raises(ValueError, match="finite"):
-        sample_variable(np.nan, rng)
+        trial.record("bad", np.nan)
+    trial.record("value", [1.0, 2.0])
+    with pytest.raises(ValueError, match="already"):
+        trial.record("value", 3.0)
+
+    copied = trial.params
+    assert isinstance(copied["value"], np.ndarray)
+    copied["value"][0] = 99.0  # type: ignore[index]
+    np.testing.assert_array_equal(trial.params["value"], [1.0, 2.0])
 
 
 def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
-    dataset = recipe().generate(n_samples=2, seed=1)
+    dataset = make_dataset(n_samples=2, seed=1)
     arrays = dict(dataset._arrays)
 
     missing = dict(arrays)
@@ -291,6 +287,11 @@ def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="time must match"):
         StructuralDataset(invalid_time, dataset.metadata)
 
+    invalid_positions = dict(arrays)
+    invalid_positions["positions"] = np.zeros((1, 2))
+    with pytest.raises(ValueError, match="positions must be a vector"):
+        StructuralDataset(invalid_positions, dataset.metadata)
+
     invalid_samples = dict(arrays)
     invalid_samples["load/force"] = np.zeros((1, 2, 20))
     with pytest.raises(ValueError, match="one entry per sample"):
@@ -304,15 +305,24 @@ def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
         StructuralDataset(arrays, invalid_metadata)[0]
 
     with pytest.raises(ValueError, match="at least one"):
-        StructuralDataset.from_records([], n_samples=1, time=dataset.time, metadata={})
+        StructuralDataset.from_records(
+            [],
+            n_samples=1,
+            time=dataset.time,
+            positions=dataset.positions,
+            metadata={},
+        )
     first_record = {
-        name: np.asarray(value[0]) for name, value in arrays.items() if name != "time"
+        name: np.asarray(value[0])
+        for name, value in arrays.items()
+        if name not in {"time", "positions"}
     }
     with pytest.raises(ValueError, match="changed fields"):
         StructuralDataset.from_records(
             [first_record, {"signal": first_record["signal"]}],
             n_samples=2,
             time=dataset.time,
+            positions=dataset.positions,
             metadata=dataset.metadata,
         )
     with pytest.raises(ValueError, match="record count"):
@@ -320,6 +330,7 @@ def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
             [first_record],
             n_samples=2,
             time=dataset.time,
+            positions=dataset.positions,
             metadata=dataset.metadata,
         )
 
@@ -354,48 +365,54 @@ def test_missing_zarr_dependency_has_clear_error(
         _import_zarr()
 
 
-def test_recipe_configuration_and_generation_failures() -> None:
-    base = systems.ShearBuilding([1.0], [10.0])
-    load = loads.WhiteNoise(rms=1)
+def test_callable_generation_validation_and_failures() -> None:
     sensor_list = [sensors.Accelerometer(position=0)]
     valid = {
-        "system": base,
-        "load": load,
+        "n_samples": 1,
+        "system_builder": lambda trial: systems.ShearBuilding([1.0], [10.0]),
+        "load_builder": lambda trial: loads.WhiteNoise(rms=1),
         "sensors": sensor_list,
-        "duration": 1.0,
-        "sampling_rate": 10.0,
+        "time": np.arange(10, dtype=np.float64) / 10.0,
+        "positions": np.asarray([0.0]),
     }
 
     invalid_arguments = [
-        {**valid, "system": object()},
-        {**valid, "load": object()},
+        {**valid, "system_builder": object()},
+        {**valid, "load_builder": object()},
         {**valid, "sensors": [object()]},
-        {**valid, "duration": 0.0},
-        {**valid, "sampling_rate": 0.0},
-        {**valid, "vary": {"": Uniform(0, 1)}},
+        {**valid, "time": [0.0]},
+        {**valid, "positions": []},
+        {**valid, "n_samples": True},
+        {**valid, "workers": True},
+        {**valid, "seed": -1},
     ]
     for arguments in invalid_arguments:
         with pytest.raises((TypeError, ValueError)):
-            DatasetRecipe(**arguments)  # type: ignore[arg-type]
+            generate_dataset(**arguments)  # type: ignore[arg-type]
 
-    with pytest.raises(NotImplementedError, match="sensor configuration"):
-        DatasetRecipe(**valid, vary={"sensors.0.noise": Uniform(0, 1)})  # type: ignore[arg-type]
-    with pytest.raises(KeyError, match="unknown"):
-        DatasetRecipe(**valid, vary={"unknown": Uniform(0, 1)})  # type: ignore[arg-type]
-
-    valid_recipe = DatasetRecipe(**valid)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="n_samples"):
-        valid_recipe.generate(n_samples=True)
-    with pytest.raises(ValueError, match="workers"):
-        valid_recipe.generate(n_samples=1, workers=True)
-    with pytest.raises(ValueError, match="seed"):
-        valid_recipe.generate(n_samples=1, seed=-1)
-    unseeded = valid_recipe.generate(n_samples=1)
+    unseeded = generate_dataset(**valid)  # type: ignore[arg-type]
     assert unseeded.metadata["seed"] >= 0  # type: ignore[operator]
 
-    failing = DatasetRecipe(
-        **valid,  # type: ignore[arg-type]
-        vary={"masses": Uniform(-2.0, -1.0)},
-    )
     with pytest.raises(RuntimeError, match="sample 0"):
-        failing.generate(n_samples=1, seed=1)
+        generate_dataset(  # type: ignore[arg-type]
+            **{**valid, "system_builder": lambda trial: object()}
+        )
+    with pytest.raises(RuntimeError, match="sample 0"):
+        generate_dataset(  # type: ignore[arg-type]
+            **{**valid, "load_builder": lambda trial: object()}
+        )
+
+    def colliding_names(trial: Trial) -> systems.ShearBuilding:
+        trial.record("a.b", 1.0)
+        trial.record("a_b", 2.0)
+        return systems.ShearBuilding([1.0], [10.0])
+
+    with pytest.raises(ValueError, match="collide"):
+        generate_dataset(**{**valid, "system_builder": colliding_names})  # type: ignore[arg-type]
+
+    def invalid_name(trial: Trial) -> systems.ShearBuilding:
+        trial.record("...", 1.0)
+        return systems.ShearBuilding([1.0], [10.0])
+
+    with pytest.raises(ValueError, match="letter or number"):
+        generate_dataset(**{**valid, "system_builder": invalid_name})  # type: ignore[arg-type]

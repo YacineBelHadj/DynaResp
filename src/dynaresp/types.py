@@ -8,15 +8,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 FloatArray = NDArray[np.float64]
-Shape = tuple[int, ...]
-
-
-class ExcitationModel(Protocol):
-    """System capability required by spatially distributed loads."""
-
-    @property
-    def excitation_coordinates(self) -> FloatArray:
-        """Coordinates on which a load may be applied."""
 
 
 class ObservationModel(Protocol):

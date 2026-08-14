@@ -6,16 +6,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 from numpy.typing import ArrayLike
 
 from dynaresp.types import FloatArray
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-    from pathlib import Path
+    from collections.abc import Sequence
 
-    from dynaresp.datasets import StructuralDataset
     from dynaresp.loads import Load
     from dynaresp.sensors import Sensor
     from dynaresp.simulation import SimulationResult
@@ -43,24 +40,12 @@ class StructuralSystem(ABC):
         """Return mass, damping, and stiffness matrices."""
 
     @abstractmethod
-    def modal_analysis(self, positions: ArrayLike | None = None) -> ModalProperties:
+    def modal_analysis(self, positions: ArrayLike) -> ModalProperties:
         """Return natural frequencies and physical mode shapes."""
-
-    @abstractmethod
-    def project_load(self, coordinates: ArrayLike, values: ArrayLike) -> FloatArray:
-        """Project a physical load history into generalized coordinates."""
 
     @abstractmethod
     def observation_vector(self, position: float) -> FloatArray:
         """Return the generalized displacement observation vector."""
-
-    @abstractmethod
-    def with_parameters(self, parameters: Mapping[str, object]) -> StructuralSystem:
-        """Return a copy with sampled physical parameters applied."""
-
-    @abstractmethod
-    def parameter_shape(self, name: str) -> tuple[int, ...]:
-        """Return the expected shape of a variable parameter."""
 
     @abstractmethod
     def to_config(self) -> dict[str, object]:
@@ -93,18 +78,13 @@ class StructuralSystem(ABC):
         """Stiffness-matrix shorthand."""
         return self.stiffness_matrix
 
-    @property
-    def excitation_coordinates(self) -> FloatArray:
-        """Default coordinate grid used by moving loads."""
-        return np.arange(self.ndof, dtype=np.float64)
-
     def simulate(
         self,
         *,
         load: Load,
         sensors: Sequence[Sensor],
-        duration: float,
-        sampling_rate: float,
+        time: ArrayLike | None = None,
+        positions: ArrayLike | None = None,
         seed: int | None = None,
     ) -> SimulationResult:
         """Simulate one fully described structural realization."""
@@ -114,38 +94,7 @@ class StructuralSystem(ABC):
             system=self,
             load=load,
             sensors=sensors,
-            duration=duration,
-            sampling_rate=sampling_rate,
+            time=time,
+            positions=positions,
             seed=seed,
-        )
-
-    def generate_dataset(
-        self,
-        *,
-        n_samples: int,
-        vary: Mapping[str, object] | None = None,
-        load: Load,
-        sensors: Sequence[Sensor],
-        duration: float,
-        sampling_rate: float,
-        output: str | Path | None = None,
-        seed: int | None = None,
-        workers: int = 1,
-    ) -> StructuralDataset:
-        """Generate an in-memory or incrementally stored structural dataset."""
-        from dynaresp.datasets import DatasetRecipe
-
-        recipe = DatasetRecipe(
-            system=self,
-            load=load,
-            sensors=sensors,
-            vary=vary or {},
-            duration=duration,
-            sampling_rate=sampling_rate,
-        )
-        return recipe.generate(
-            n_samples=n_samples,
-            output=output,
-            seed=seed,
-            workers=workers,
         )

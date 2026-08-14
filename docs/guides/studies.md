@@ -1,137 +1,142 @@
 # Dataset generation
 
 <p class="lead">
-Turn one simulation definition into a deterministic collection of measured
-signals, physical states, sampled parameters, targets, and metadata.
+Build each structural realization in ordinary Python. DynaResp supplies a
+seeded trial, runs the simulation, and stores the complete response and the
+parameters recorded by that trial.
 </p>
 
-## Define a recipe
+## Define the builders
 
-Use the system convenience method for the shortest path:
+The API follows the same basic pattern as an Optuna objective: your functions
+receive a `Trial` and decide what to construct.
 
 ```python
-from dynaresp import LogUniform, Uniform, loads, sensors
+import numpy as np
 
-dataset = system.generate_dataset(
+import dynaresp as dr
+
+dr.set_time_axis(np.arange(1000) / 100.0)
+dr.set_position_axis(np.arange(3))
+
+
+def build_system(trial: dr.Trial) -> dr.ShearBuilding:
+    masses = [trial.suggest_float(f"mass_{floor}", 800.0, 1200.0) for floor in range(3)]
+    stiffnesses = [
+        trial.suggest_float(
+            f"stiffness_{floor}",
+            5.0e5,
+            2.0e6,
+            log=True,
+        )
+        for floor in range(3)
+    ]
+    return dr.ShearBuilding(
+        masses=masses,
+        stiffnesses=stiffnesses,
+        damping_ratio=trial.suggest_float(
+            "damping_ratio",
+            0.005,
+            0.03,
+        ),
+    )
+
+
+def build_load(trial: dr.Trial) -> dr.loads.WhiteNoise:
+    return dr.loads.WhiteNoise(
+        position=0,
+        rms=trial.suggest_float("load_rms", 5.0, 20.0, log=True),
+    )
+```
+
+The same `Trial` is passed to `build_system` and then `build_load`. This makes
+conditional and coupled definitions straightforward: the builders can share
+ordinary helper functions and the same random generator.
+
+## Generate the data
+
+```python
+layout = [dr.sensors.Accelerometer(position=i) for i in range(3)]
+
+dataset = dr.generate_dataset(
     n_samples=10_000,
-    vary={
-        "masses": Uniform(800.0, 1200.0),
-        "stiffnesses": LogUniform(5.0e5, 2.0e6),
-        "damping_ratio": Uniform(0.005, 0.03),
-        "load.rms": Uniform(5.0, 20.0),
-    },
-    load=loads.WhiteNoise(dof=0, rms=10.0),
-    sensors=[sensors.Accelerometer(position=i) for i in range(3)],
-    duration=10.0,
-    sampling_rate=100.0,
+    system_builder=build_system,
+    load_builder=build_load,
+    sensors=layout,
     seed=42,
+    workers=4,
 )
 ```
 
-Or retain a reusable `DatasetRecipe` explicitly:
+`system_builder` must return a `StructuralSystem`; `load_builder` must return a
+`Load`. Sensors are supplied directly and their stochastic effects receive an
+independent deterministic stream for every sample.
 
-```python
-from dynaresp import DatasetRecipe
+## Trial methods
 
-recipe = DatasetRecipe(
-    system=system,
-    load=load,
-    sensors=sensor_layout,
-    vary={"damping_ratio": Uniform(0.005, 0.03)},
-    duration=10.0,
-    sampling_rate=100.0,
-)
+`Trial` provides a deliberately small Optuna-like interface:
 
-dataset = recipe.generate(n_samples=1000, seed=42)
-```
-
-## Variable specifications
-
-| Specification | Meaning |
+| Method | Result |
 | --- | --- |
-| `Uniform(low, high)` | Uniform samples on `[low, high)` |
-| `LogUniform(low, high)` | Uniform in logarithmic space |
-| `Normal(mean, standard_deviation)` | Normal samples |
-| `Choice(values)` | Select one complete population member |
-| Scalar | Constant value, broadcast to the parameter shape |
-| Sequence | Shorthand choice population |
-| SciPy-like object | Calls `rvs(size=..., random_state=rng)` |
-| Callable | Calls the custom sampler with a NumPy generator |
+| `suggest_float(name, low, high)` | Linear uniform float |
+| `suggest_float(name, low, high, log=True)` | Log-uniform float |
+| `suggest_int(name, low, high)` | Integer including both bounds |
+| `suggest_categorical(name, choices)` | One numeric choice |
+| `record(name, value)` | Store a custom numeric scalar or array |
+| `rng` | The sample's NumPy generator |
 
-A scalar distribution applied to a vector parameter draws one independent
-value per component. `Choice` selects one complete member whose shape must
-match the parameter.
+All suggested and recorded values become `sample.target` entries and are also
+stored under `parameters/` in the dataset.
 
-## Parameter names
+## Full control with NumPy
 
-Unprefixed names target the system:
+Use `trial.rng` for correlations, conditional models, or distributions that do
+not fit the suggestion helpers. Call `record` for values that must be retained
+as ground truth.
 
 ```python
-vary = {
-    "masses": Uniform(800.0, 1200.0),
-    "damping_ratio": Uniform(0.005, 0.03),
-}
+def build_correlated_system(trial: dr.Trial) -> dr.ShearBuilding:
+    covariance = np.array([[1.0, 0.7], [0.7, 1.0]])
+    latent = trial.rng.multivariate_normal([0.0, 0.0], covariance)
+    trial.record("latent", latent)
+
+    masses = 1000.0 + 80.0 * latent
+    return dr.ShearBuilding(
+        masses=masses,
+        stiffnesses=[1.0e6, 8.0e5],
+    )
 ```
 
-Prefix load parameters with `load.`:
+Builders may contain arbitrary validation and branching. All samples in one
+dataset must still produce the same response shapes and record the same
+parameter names, because the result is a rectangular dataset.
+
+## In-memory and Zarr output
+
+Without `output`, records are stacked in memory. For large studies, provide a
+new Zarr path:
 
 ```python
-vary = {"load.rms": LogUniform(5.0, 20.0)}
-```
-
-Beam damage uses dotted names:
-
-```python
-vary = {
-    "damage.position": Uniform(0.5, 4.5),
-    "damage.severity": Uniform(0.0, 0.30),
-}
-```
-
-Sensor configuration variation is not currently supported. Stochastic sensor
-effects are independently realized for every sample.
-
-## In-memory generation
-
-Without `output`, records are stacked into NumPy arrays:
-
-```python
-dataset = recipe.generate(
-    n_samples=100,
-    seed=42,
-    workers=1,
-)
-```
-
-Use this mode for experiments that comfortably fit in memory.
-
-## Incremental Zarr generation
-
-```python
-dataset = recipe.generate(
+dataset = dr.generate_dataset(
     n_samples=100_000,
+    system_builder=build_system,
+    load_builder=build_load,
+    sensors=layout,
     output="data/building.zarr",
-    workers=8,
     seed=42,
+    workers=8,
 )
 ```
 
-Each completed sample is written directly to chunked Zarr arrays. Only a
-bounded future buffer is retained, and records are committed in sample-index
-order. The output path must not already exist.
-
-Reopen without running a simulation:
+Samples are committed in index order with a bounded worker buffer. Reopen the
+lazy dataset without rerunning the builders:
 
 ```python
-from dynaresp import StructuralDataset
-
-dataset = StructuralDataset.open("data/building.zarr")
+dataset = dr.StructuralDataset.open("data/building.zarr")
 sample = dataset[500]
 ```
 
-Zarr-backed sample arrays remain lazy until indexed or converted.
-
-## Inspect a sample
+## Inspect and export
 
 ```python
 sample = dataset[0]
@@ -145,46 +150,17 @@ sample.load
 sample.metadata
 ```
 
-Every varied value is stored both as a physical parameter and an ML-friendly
-target. Dots become underscores, so `damage.severity` becomes
-`damage_severity`.
+Machine-learning and analysis views remain available:
 
-Use `dataset.summary()` for a compact overview and see the
-[dataset schema](schema.md) for every stored array.
-
-## Machine-learning and analysis views
-
-=== "PyTorch"
-
-    ```python
-    torch_dataset = dataset.to_torch(
-        inputs="signal",
-        targets="damage_severity",
-        extras=["frequencies", "stiffness_matrix"],
-    )
-    ```
-
-    The adapter remains sample-indexed and does not materialize a complete
-    Zarr dataset.
-
-=== "xarray"
-
-    ```python
-    labeled = dataset.to_xarray()
-    ```
-
-    Produces labeled signal, clean-signal, modal-frequency, and scalar-
-    parameter variables.
-
-=== "pandas"
-
-    ```python
-    properties = dataset.properties()
-    ```
-
-    Produces scalar physical parameters and modal frequencies as columns.
-
-Install `dynaresp[torch]` or `dynaresp[analysis]` for these optional adapters.
+```python
+torch_dataset = dataset.to_torch(
+    inputs="signal",
+    targets="damping_ratio",
+    extras=["frequencies", "stiffness_matrix"],
+)
+labeled = dataset.to_xarray()
+properties = dataset.properties()
+```
 
 ## Versioned beam-damage benchmark
 
@@ -199,5 +175,6 @@ train = BeamDamage(
 )
 ```
 
-Later calls without `generate=True` reopen the existing Zarr dataset. Train and
-test splits use distinct fixed seeds.
+This predefined dataset uses the same public builder API and fixed seeds. Its
+beam targets include `damaged_element` and `stiffness_reduction`; inspect
+`sample.target` for the complete parameter set.

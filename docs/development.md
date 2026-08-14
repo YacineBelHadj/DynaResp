@@ -29,23 +29,19 @@ The configured coverage threshold is 90 percent.
 
 ```text
 src/dynaresp/
-  systems/       structural models and projection
+  systems/       structural models
   loads/         point, moving, and callback loads
   sensors/       observations and measurement effects
-  simulation/    time grid, solver, and results
-  datasets/      recipes, storage, adapters, benchmarks
-  distributions.py
-  factory.py
+  simulation/    solver and results
+  datasets/      callable generation, storage, adapters, benchmarks
 ```
 
-Domain packages depend on narrow protocols from `dynaresp.types`. The component
-factory is the composition root and may depend on all concrete component
-families.
+Domain packages depend on narrow protocols from `dynaresp.types`.
 
 ## Change guidelines
 
 - Preserve public behavior during refactors.
-- Keep system-specific projection inside systems, not loads.
+- Keep load projection inside the solver, not loads.
 - Keep measurement effects outside the structural solver.
 - Add abstractions only when they remove concrete duplication or coupling.
 - Add tests at the narrowest meaningful public boundary.

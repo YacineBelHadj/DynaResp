@@ -1,25 +1,29 @@
 # Datasets API
 
-The dataset layer repeats a simulation recipe across deterministic sample
-indices. Recipes define what varies; realization factories materialize one
-independent system, load, and sensor layout; datasets expose the results in
-memory or in Zarr.
+Dataset generation is controlled by two user-defined builders. Both receive a
+seeded `Trial`; one returns the structural system and the other returns the
+load. Sensors and axes are supplied separately.
 
 ```python
-from dynaresp import DatasetRecipe, StructuralDataset
-from dynaresp.datasets import RealizationFactory
+import dynaresp as dr
+
+dataset = dr.generate_dataset(
+    n_samples=100,
+    system_builder=build_system,
+    load_builder=build_load,
+    sensors=sensor_layout,
+    seed=42,
+)
 ```
 
-Start with the [dataset studies guide](../guides/studies.md), then consult the
-[schema reference](../guides/schema.md) for stored dimensions and metadata.
+Start with the [dataset generation guide](../guides/studies.md), then consult
+the [schema reference](../guides/schema.md) for stored dimensions and metadata.
 
-## Recipe and realization
+## Generation
 
-::: dynaresp.datasets.DatasetRecipe
+::: dynaresp.generate_dataset
 
-::: dynaresp.datasets.Realization
-
-::: dynaresp.datasets.RealizationFactory
+::: dynaresp.Trial
 
 ## Dataset access
 
@@ -27,6 +31,6 @@ Start with the [dataset studies guide](../guides/studies.md), then consult the
 
 ::: dynaresp.datasets.StructuralSample
 
-## Predefined studies
+## Predefined datasets
 
 ::: dynaresp.datasets.BeamDamage

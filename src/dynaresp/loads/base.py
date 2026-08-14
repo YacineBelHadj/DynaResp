@@ -1,65 +1,70 @@
-"""System-independent load specifications."""
+"""Loads evaluated on caller-supplied space and time axes."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from dynaresp.types import ExcitationModel, FloatArray
+from dynaresp.axes import (
+    resolve_position_axis,
+    resolve_time_axis,
+    validate_positions,
+    validate_time,
+)
+from dynaresp.types import FloatArray
 
 
 @dataclass(frozen=True)
 class LoadHistory:
-    """A force field before system-specific generalized projection."""
+    """A force field defined on explicit position and time axes."""
 
-    coordinates: FloatArray
+    time: FloatArray
+    positions: FloatArray
     values: FloatArray
     description: dict[str, object]
 
     def __post_init__(self) -> None:
-        coordinates = validate_coordinates(self.coordinates)
+        time = validate_time(self.time)
+        positions = validate_positions(self.positions)
         values = np.asarray(self.values, dtype=np.float64)
-        if values.ndim != 2 or values.shape[0] != coordinates.size:
-            raise ValueError("load values must have shape (coordinates, time)")
+        if values.shape != (positions.size, time.size):
+            raise ValueError("load values must have shape (positions, time)")
         if not np.all(np.isfinite(values)):
             raise ValueError("load values must contain finite values")
-        object.__setattr__(self, "coordinates", coordinates)
+        object.__setattr__(self, "time", time)
+        object.__setattr__(self, "positions", positions)
         object.__setattr__(self, "values", values.copy())
         object.__setattr__(self, "description", dict(self.description))
 
 
 class Load(ABC):
-    """A reusable excitation that is evaluated for each simulation."""
+    """A reusable excitation evaluated on axes supplied by the caller."""
 
-    @abstractmethod
     def generate(
         self,
-        system: ExcitationModel,
+        time: ArrayLike | None = None,
+        positions: ArrayLike | None = None,
+        *,
+        seed: int | None = None,
+    ) -> LoadHistory:
+        """Generate a position-by-time force field."""
+        return self._generate(
+            resolve_time_axis(time),
+            resolve_position_axis(positions),
+            np.random.default_rng(seed),
+        )
+
+    @abstractmethod
+    def _generate(
+        self,
         time: FloatArray,
+        positions: FloatArray,
         rng: np.random.Generator,
     ) -> LoadHistory:
-        """Generate a physical space-by-time load history."""
-
-    def parameter_shape(self, name: str) -> tuple[int, ...]:
-        if not hasattr(self, name):
-            raise KeyError(f"unknown load parameter {name!r}")
-        value = getattr(self, name)
-        if value is None:
-            return ()
-        return tuple(int(dimension) for dimension in np.asarray(value).shape)
-
-    def with_parameters(self, parameters: Mapping[str, object]) -> Load:
-        if not is_dataclass(self):
-            raise TypeError("custom loads must implement with_parameters")
-        allowed = {field.name for field in fields(self)}
-        unknown = set(parameters) - allowed
-        if unknown:
-            raise KeyError(f"unknown load parameters: {sorted(unknown)}")
-        return replace(self, **parameters)
+        """Generate a field from validated axes and a random generator."""
 
     def to_config(self) -> dict[str, object]:
         if not is_dataclass(self):
@@ -83,7 +88,7 @@ class Load(ABC):
 
 @dataclass(frozen=True)
 class SumLoad(Load):
-    """Superposition of multiple load specifications."""
+    """Superposition of loads evaluated on the same axes."""
 
     loads: tuple[Load, ...]
 
@@ -91,13 +96,13 @@ class SumLoad(Load):
         if not self.loads:
             raise ValueError("loads must not be empty")
 
-    def generate(
+    def _generate(
         self,
-        system: ExcitationModel,
         time: FloatArray,
+        positions: FloatArray,
         rng: np.random.Generator,
     ) -> LoadHistory:
-        histories: list[LoadHistory] = []
+        values = np.zeros((positions.size, time.size), dtype=np.float64)
         child_seeds = rng.integers(
             0,
             np.iinfo(np.uint64).max,
@@ -105,40 +110,16 @@ class SumLoad(Load):
             dtype=np.uint64,
         )
         for load, seed in zip(self.loads, child_seeds, strict=True):
-            histories.append(
-                load.generate(system, time, np.random.default_rng(int(seed)))
+            history = load._generate(
+                time,
+                positions,
+                np.random.default_rng(int(seed)),
             )
-        coordinates = np.concatenate([history.coordinates for history in histories])
-        values = np.concatenate([history.values for history in histories], axis=0)
-        return LoadHistory(
-            coordinates=coordinates,
-            values=values,
-            description=self.to_config(),
-        )
+            values += history.values
+        return LoadHistory(time, positions, values, self.to_config())
 
     def to_config(self) -> dict[str, object]:
         return {
             "type": type(self).__name__,
             "loads": [load.to_config() for load in self.loads],
         }
-
-
-def validate_time(time: ArrayLike) -> FloatArray:
-    """Validate the shared uniformly sampled time coordinate."""
-    values = np.asarray(time, dtype=np.float64)
-    if values.ndim != 1 or values.size < 2 or not np.all(np.isfinite(values)):
-        raise ValueError("time must be a finite vector with at least two samples")
-    steps = np.diff(values)
-    if np.any(steps <= 0.0) or not np.allclose(steps, steps[0]):
-        raise ValueError("time must be strictly increasing and equally spaced")
-    return values.copy()
-
-
-def validate_coordinates(coordinates: ArrayLike) -> FloatArray:
-    """Return a non-empty, finite physical coordinate vector."""
-    values = np.asarray(coordinates, dtype=np.float64)
-    if values.ndim != 1 or values.size == 0:
-        raise ValueError("load coordinates must be a non-empty vector")
-    if not np.all(np.isfinite(values)):
-        raise ValueError("load coordinates must contain finite values")
-    return values.copy()

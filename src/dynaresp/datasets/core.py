@@ -29,6 +29,7 @@ class StructuralSample:
     signal: FloatArray
     clean_signal: FloatArray
     time: FloatArray
+    positions: FloatArray
     target: dict[str, float | FloatArray]
     system: dict[str, object]
     modal: dict[str, FloatArray]
@@ -39,7 +40,7 @@ class StructuralSample:
 class StructuralDataset:
     """Lazy, indexable collection of structural simulations."""
 
-    schema_version = 1
+    schema_version = 3
 
     def __init__(
         self,
@@ -56,6 +57,7 @@ class StructuralDataset:
     def _validate(self) -> None:
         required = {
             "time",
+            "positions",
             "signal",
             "clean_signal",
             "response/displacement",
@@ -66,9 +68,7 @@ class StructuralDataset:
             "system/stiffness_matrix",
             "modal/frequencies_hz",
             "modal/mode_shapes",
-            "modal/positions",
             "load/force",
-            "load/coordinates",
             "load/values",
             "metadata/seed",
         }
@@ -82,8 +82,10 @@ class StructuralDataset:
             raise ValueError("clean_signal must match signal")
         if self._arrays["time"].shape != (signal_shape[2],):
             raise ValueError("time must match the signal time dimension")
+        if len(self._arrays["positions"].shape) != 1:
+            raise ValueError("positions must be a vector")
         for name, array in self._arrays.items():
-            if name != "time" and array.shape[0] != signal_shape[0]:
+            if name not in {"time", "positions"} and array.shape[0] != signal_shape[0]:
                 raise ValueError(f"{name} must contain one entry per sample")
 
     def __len__(self) -> int:
@@ -103,6 +105,11 @@ class StructuralDataset:
     def time(self) -> FloatArray:
         """Shared simulation time coordinate."""
         return np.asarray(self._arrays["time"], dtype=np.float64)
+
+    @property
+    def positions(self) -> FloatArray:
+        """Shared physical-position or MDOF-index axis."""
+        return np.asarray(self._arrays["positions"], dtype=np.float64)
 
     def __getitem__(self, index: int) -> StructuralSample:
         if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
@@ -148,15 +155,9 @@ class StructuralDataset:
             "mode_shapes": np.asarray(
                 self._arrays["modal/mode_shapes"][resolved], dtype=np.float64
             ),
-            "positions": np.asarray(
-                self._arrays["modal/positions"][resolved], dtype=np.float64
-            ),
         }
         load = {
             "force": np.asarray(self._arrays["load/force"][resolved], dtype=np.float64),
-            "coordinates": np.asarray(
-                self._arrays["load/coordinates"][resolved], dtype=np.float64
-            ),
             "values": np.asarray(
                 self._arrays["load/values"][resolved], dtype=np.float64
             ),
@@ -167,7 +168,7 @@ class StructuralDataset:
             "seed": int(self._arrays["metadata/seed"][resolved]),
             "dynaresp_version": self.metadata.get("dynaresp_version", "unknown"),
             "parameters": parameters,
-            "recipe": self.metadata.get("recipe", {}),
+            "generation": self.metadata.get("generation", {}),
         }
         return StructuralSample(
             signal=np.asarray(self._arrays["signal"][resolved], dtype=np.float64),
@@ -175,6 +176,7 @@ class StructuralDataset:
                 self._arrays["clean_signal"][resolved], dtype=np.float64
             ),
             time=self.time,
+            positions=self.positions,
             target=target,
             system=system,
             modal=modal,
@@ -275,7 +277,11 @@ class StructuralDataset:
                     data_vars[str(name)] = (("sample",), values)
         return xr.Dataset(
             data_vars=data_vars,
-            coords={"time": self.time, "sample": np.arange(len(self))},
+            coords={
+                "time": self.time,
+                "position": self.positions,
+                "sample": np.arange(len(self)),
+            },
             attrs={"dynaresp": self.metadata},
         )
 
@@ -310,11 +316,11 @@ class StructuralDataset:
             "dynaresp StructuralDataset",
             f"Samples: {len(self):,}",
             f"System: {self.metadata.get('system_type', 'unknown')}",
-            f"Duration: {self.metadata.get('duration', 'unknown')} s",
-            f"Sampling rate: {self.metadata.get('sampling_rate', 'unknown')} Hz",
+            f"Time samples: {self.time.size}",
+            f"Position samples: {self.positions.size}",
             f"Sensors: {signal_shape[1]}",
             f"Signal shape: {signal_shape[1:]}",
-            f"Variable parameters: {variable_text or 'none'}",
+            f"Recorded parameters: {variable_text or 'none'}",
             f"Storage: {'Zarr (lazy)' if self._store is not None else 'memory'}",
         ]
         return "\n".join(lines)
@@ -326,6 +332,7 @@ class StructuralDataset:
         *,
         n_samples: int,
         time: FloatArray,
+        positions: FloatArray,
         metadata: Mapping[str, object],
         output: str | Path | None = None,
     ) -> StructuralDataset:
@@ -344,6 +351,7 @@ class StructuralDataset:
                     collected[name].append(value)
             arrays: dict[str, Array] = {
                 "time": np.asarray(time, dtype=np.float64),
+                "positions": np.asarray(positions, dtype=np.float64),
                 **{name: np.stack(values) for name, values in collected.items()},
             }
             if arrays["signal"].shape[0] != n_samples:
@@ -353,6 +361,7 @@ class StructuralDataset:
         zarr = _import_zarr()
         group = zarr.open_group(str(Path(output)), mode="w-")
         _zarr_create(group, "time", np.asarray(time, dtype=np.float64), None)
+        _zarr_create(group, "positions", np.asarray(positions, dtype=np.float64), None)
         array_keys = list(first)
         for name, value in first.items():
             _zarr_create(group, name, value, n_samples)
@@ -371,7 +380,10 @@ class StructuralDataset:
             written += 1
         if written != n_samples:
             raise ValueError("record count does not match n_samples")
-        stored_metadata = {**metadata, "array_keys": ["time", *array_keys]}
+        stored_metadata = {
+            **metadata,
+            "array_keys": ["time", "positions", *array_keys],
+        }
         group.attrs["metadata_json"] = json.dumps(stored_metadata, sort_keys=True)
         return cls.open(output)
 

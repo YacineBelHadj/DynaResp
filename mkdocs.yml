@@ -58,14 +58,12 @@ nav:
       - Sensors: guides/sensors.md
       - Simulation results: guides/simulation.md
       - Dataset generation: guides/studies.md
-      - Configuration and factories: guides/configuration.md
   - Data and reproducibility:
       - Dataset schema: guides/schema.md
       - Reproducibility: guides/reproducibility.md
       - Physical scope: physical-scope.md
   - Tutorials:
       - Notebook series: notebooks/index.md
-      - Interactive Molab tour: https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/main/examples/marimo/dynaresp_explorer.py
       - Executable workflow: notebooks/shm-excitation.ipynb
   - API reference:
       - Systems: api/models.md
@@ -73,8 +71,6 @@ nav:
       - Sensors: api/sensors.md
       - Simulation: api/simulation.md
       - Datasets: api/studies.md
-      - Distributions: api/distributions.md
-      - Construction: api/factory.md
   - Project:
       - Development: development.md
 

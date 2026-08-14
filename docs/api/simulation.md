@@ -1,34 +1,26 @@
 # Simulation API
 
-The simulation layer connects one structural system, one load, and an optional
-sensor sequence. Most applications call `simulate` directly or construct a
-`TimeGrid` and pass it through a dataset recipe.
+The caller configures both numerical axes:
 
 ```python
-from dynaresp.simulation import TimeGrid, simulate
+import dynaresp as dr
+from dynaresp.simulation import simulate
 
-time = TimeGrid(duration=10.0, sampling_rate=200.0)
+dr.set_time_axis(time)
+dr.set_position_axis(positions)
+
 result = simulate(
     system=system,
     load=load,
     sensors=sensor_layout,
-    duration=time.duration,
-    sampling_rate=time.sampling_rate,
     seed=42,
 )
 ```
 
-Array shapes and solver assumptions are documented in the
-[simulation guide](../guides/simulation.md).
+::: dynaresp.set_time_axis
 
-## Time discretization
-
-::: dynaresp.simulation.TimeGrid
-
-## Solver
+::: dynaresp.set_position_axis
 
 ::: dynaresp.simulation.simulate
-
-## Results
 
 ::: dynaresp.simulation.SimulationResult

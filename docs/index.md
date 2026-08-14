@@ -35,25 +35,28 @@ flowchart LR
 ## First simulation
 
 ```python
-from dynaresp import loads, sensors, systems
+import numpy as np
 
-system = systems.ShearBuilding(
+import dynaresp as dr
+
+dr.set_time_axis(np.arange(1000) / 100.0)
+dr.set_position_axis(np.arange(3))
+
+system = dr.systems.ShearBuilding(
     masses=[1000.0, 900.0, 800.0],
     stiffnesses=[1.0e6, 8.0e5, 6.0e5],
     damping_ratio=0.02,
 )
 
 result = system.simulate(
-    load=loads.WhiteNoise(dof=0, rms=10.0),
+    load=dr.loads.WhiteNoise(position=0, rms=10.0),
     sensors=[
-        sensors.Accelerometer(position=0),
-        sensors.Accelerometer(
+        dr.sensors.Accelerometer(position=0),
+        dr.sensors.Accelerometer(
             position=2,
-            noise=sensors.GaussianNoise(snr_db=30.0),
+            noise=dr.sensors.GaussianNoise(snr_db=30.0),
         ),
     ],
-    duration=10.0,
-    sampling_rate=100.0,
     seed=42,
 )
 ```
@@ -65,9 +68,9 @@ result = system.simulate(
   <code>result.mode_shapes<br>(3 modes, 3 positions)</code>
 </div>
 
-The same workflow applies to matrix-defined MDOF systems and finite-element
-beam models. Loads always generate a physical force history; each system owns
-the projection into its generalized coordinates.
+The same workflow applies to matrix-defined MDOF systems and the simply
+supported finite-element beam. Loads generate a complete field on the
+supplied axes; the solver projects it into generalized coordinates.
 
 ## Choose a path
 
@@ -82,8 +85,8 @@ the projection into its generalized coordinates.
 
 -   **Model a structure**
 
-    Choose assembled masses, direct matrices, a shear building, or one of five
-    beam boundary conditions.
+    Choose assembled masses, direct matrices, a shear building, or the
+    finite-element beam.
 
     [Read the system guides](guides/mdof.md)
 
@@ -116,6 +119,6 @@ the projection into its generalized coordinates.
 
 !!! note "Physical scope"
     DynaResp currently models linear time-invariant dynamics. Beam models use
-    Euler-Bernoulli elements followed by modal reduction. Review the
+    two-node bending elements followed by modal reduction. Review the
     [physical scope](physical-scope.md) before using generated data as a model
     of a real structure.

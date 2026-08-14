@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import Self
 
@@ -173,36 +173,18 @@ class MDOFSystem(StructuralSystem):
             raise RuntimeError("attach at least one mass before using the system")
         return self._M.copy(), self._C.copy(), self._K.copy()
 
-    def modal_analysis(self, positions: ArrayLike | None = None) -> ModalProperties:
-        if positions is not None:
-            requested = np.asarray(positions, dtype=np.float64)
-            expected = np.arange(self.ndof, dtype=np.float64)
-            if requested.shape != expected.shape or not np.array_equal(
-                requested, expected
-            ):
-                raise ValueError("MDOF modal positions must be all DOF indices")
+    def modal_analysis(self, positions: ArrayLike) -> ModalProperties:
+        requested = np.asarray(positions, dtype=np.float64)
+        expected = np.arange(self.ndof, dtype=np.float64)
+        if requested.shape != expected.shape or not np.array_equal(requested, expected):
+            raise ValueError("MDOF positions must be all DOF indices")
         eigenvalues, vectors = linalg.eigh(self._K, self._M)
         frequencies = np.sqrt(np.maximum(eigenvalues, 0.0)) / (2.0 * np.pi)
         return ModalProperties(
             frequencies_hz=np.asarray(frequencies, dtype=np.float64),
             mode_shapes=np.asarray(vectors.T, dtype=np.float64),
-            positions=np.arange(self.ndof, dtype=np.float64),
+            positions=requested.copy(),
         )
-
-    def project_load(self, coordinates: ArrayLike, values: ArrayLike) -> FloatArray:
-        locations = np.asarray(coordinates, dtype=np.float64)
-        force = np.asarray(values, dtype=np.float64)
-        if locations.ndim != 1 or force.ndim != 2 or force.shape[0] != locations.size:
-            raise ValueError("load values must have one row per coordinate")
-        projected = np.zeros((self.ndof, force.shape[1]), dtype=np.float64)
-        for row, location in enumerate(locations):
-            if not float(location).is_integer():
-                raise ValueError("MDOF load coordinates must be integer DOF indices")
-            index = int(location)
-            if index < 0 or index >= self.ndof:
-                raise ValueError("load DOF index is outside the system")
-            projected[index] += force[row]
-        return projected
 
     def observation_vector(self, position: float) -> FloatArray:
         converted = float(position)
@@ -214,31 +196,6 @@ class MDOFSystem(StructuralSystem):
         vector = np.zeros(self.ndof, dtype=np.float64)
         vector[index] = 1.0
         return vector
-
-    def parameter_shape(self, name: str) -> tuple[int, ...]:
-        aliases = {"M": self._M, "C": self._C, "K": self._K}
-        if name not in aliases:
-            raise KeyError(f"unknown MDOF parameter {name!r}")
-        return aliases[name].shape
-
-    def with_parameters(self, parameters: Mapping[str, object]) -> MDOFSystem:
-        allowed = {"M", "C", "K"}
-        unknown = set(parameters) - allowed
-        if unknown:
-            raise KeyError(f"unknown MDOF parameters: {sorted(unknown)}")
-        if self._attachments:
-            clone = deepcopy(self)
-            if parameters:
-                raise ValueError(
-                    "vary assembled systems through ShearBuilding or direct M, C, K"
-                )
-            return clone
-        return MDOFSystem(
-            M=np.asarray(parameters.get("M", self._M), dtype=np.float64),
-            C=np.asarray(parameters.get("C", self._C), dtype=np.float64),
-            K=np.asarray(parameters.get("K", self._K), dtype=np.float64),
-            labels=self.labels,
-        )
 
     def to_config(self) -> dict[str, object]:
         return {
@@ -278,31 +235,6 @@ class ShearBuilding(MDOFSystem):
                 stiffness[story - 1, story] -= self.stiffnesses[story]
         damping = _modal_damping(mass, stiffness, self.damping_ratio)
         super().__init__(M=mass, C=damping, K=stiffness, labels=labels)
-
-    def parameter_shape(self, name: str) -> tuple[int, ...]:
-        if name == "masses":
-            return self.masses.shape
-        if name == "stiffnesses":
-            return self.stiffnesses.shape
-        if name == "damping_ratio":
-            return ()
-        raise KeyError(f"unknown ShearBuilding parameter {name!r}")
-
-    def with_parameters(self, parameters: Mapping[str, object]) -> ShearBuilding:
-        allowed = {"masses", "stiffnesses", "damping_ratio"}
-        unknown = set(parameters) - allowed
-        if unknown:
-            raise KeyError(f"unknown ShearBuilding parameters: {sorted(unknown)}")
-        return ShearBuilding(
-            masses=np.asarray(parameters.get("masses", self.masses), dtype=np.float64),
-            stiffnesses=np.asarray(
-                parameters.get("stiffnesses", self.stiffnesses), dtype=np.float64
-            ),
-            damping_ratio=finite_float(
-                "damping_ratio", parameters.get("damping_ratio", self.damping_ratio)
-            ),
-            labels=self.labels,
-        )
 
     def to_config(self) -> dict[str, object]:
         return {

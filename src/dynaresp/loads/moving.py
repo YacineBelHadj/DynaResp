@@ -1,4 +1,4 @@
-"""Loads whose application point moves over physical coordinates."""
+"""Idealized moving loads on a caller-supplied position axis."""
 
 from __future__ import annotations
 
@@ -6,48 +6,33 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dynaresp.types import ExcitationModel, FloatArray
+from dynaresp.types import FloatArray
 from dynaresp.validation import finite_float, positive_float
 
-from .base import Load, LoadHistory, validate_time
+from .base import Load, LoadHistory
 
 
 def _moving_field(
-    coordinates: FloatArray,
-    positions: FloatArray,
+    axis: FloatArray,
+    moving_positions: FloatArray,
     profile: FloatArray,
     active: np.ndarray[tuple[int], np.dtype[np.bool_]],
 ) -> FloatArray:
-    field = np.zeros((coordinates.size, positions.size), dtype=np.float64)
-    coordinate_tolerance = (
-        np.finfo(np.float64).eps * max(1.0, float(np.max(np.abs(coordinates)))) * 16.0
-    )
-    for column in np.flatnonzero(active):
-        right = int(np.searchsorted(coordinates, positions[column]))
-        if right == 0:
-            field[0, column] += profile[column]
-        elif right == coordinates.size:
-            field[-1, column] += profile[column]
-        elif np.isclose(
-            coordinates[right],
-            positions[column],
-            rtol=0.0,
-            atol=coordinate_tolerance,
-        ):
-            field[right, column] += profile[column]
-        else:
-            left = right - 1
-            fraction = (positions[column] - coordinates[left]) / (
-                coordinates[right] - coordinates[left]
-            )
-            field[left, column] += (1.0 - fraction) * profile[column]
-            field[right, column] += fraction * profile[column]
+    """Place each active point force at its nearest supplied position."""
+    field = np.zeros((axis.size, moving_positions.size), dtype=np.float64)
+    columns = np.flatnonzero(active)
+    if columns.size:
+        rows = np.argmin(
+            np.abs(axis[:, None] - moving_positions[columns][None, :]),
+            axis=0,
+        )
+        field[rows, columns] += profile[columns]
     return field
 
 
 @dataclass(frozen=True)
 class MovingLoad(Load):
-    """A point load moving along the system's physical coordinate grid."""
+    """One point force moving at constant speed."""
 
     value: float
     speed: float
@@ -61,33 +46,31 @@ class MovingLoad(Load):
         finite_float("start_position", self.start_position)
         finite_float("start_time", self.start_time)
 
-    def generate(
+    def _generate(
         self,
-        system: ExcitationModel,
         time: FloatArray,
+        positions: FloatArray,
         rng: np.random.Generator,
     ) -> LoadHistory:
         del rng
-        times = validate_time(time)
-        coordinates = system.excitation_coordinates
-        positions = self.start_position + self.speed * (times - self.start_time)
+        moving_positions = self.start_position + self.speed * (time - self.start_time)
         active = (
-            (times >= self.start_time)
-            & (positions >= coordinates[0])
-            & (positions <= coordinates[-1])
+            (time >= self.start_time)
+            & (moving_positions >= positions[0])
+            & (moving_positions <= positions[-1])
         )
         values = _moving_field(
-            coordinates,
             positions,
-            np.full(times.size, self.value, dtype=np.float64),
+            moving_positions,
+            np.full(time.size, self.value, dtype=np.float64),
             active,
         )
-        return LoadHistory(coordinates, values, self.to_config())
+        return LoadHistory(time, positions, values, self.to_config())
 
 
 @dataclass(frozen=True)
 class TwoWheelLoad(Load):
-    """Two prescribed moving wheel forces separated by an axle spacing."""
+    """Two moving point forces separated by a fixed wheel spacing."""
 
     front_load: float
     rear_load: float
@@ -103,46 +86,43 @@ class TwoWheelLoad(Load):
             raise ValueError("speed must be non-zero")
         positive_float("wheel_spacing", self.wheel_spacing)
         finite_float("start_position", self.start_position)
+        finite_float("start_time", self.start_time)
 
-    def generate(
+    def _generate(
         self,
-        system: ExcitationModel,
         time: FloatArray,
+        positions: FloatArray,
         rng: np.random.Generator,
     ) -> LoadHistory:
         del rng
-        times = validate_time(time)
-        coordinates = system.excitation_coordinates
-        front = self.start_position + self.speed * (times - self.start_time)
+        front = self.start_position + self.speed * (time - self.start_time)
         rear = front - np.sign(self.speed) * self.wheel_spacing
         active_front = (
-            (times >= self.start_time)
-            & (front >= coordinates[0])
-            & (front <= coordinates[-1])
+            (time >= self.start_time)
+            & (front >= positions[0])
+            & (front <= positions[-1])
         )
         active_rear = (
-            (times >= self.start_time)
-            & (rear >= coordinates[0])
-            & (rear <= coordinates[-1])
+            (time >= self.start_time) & (rear >= positions[0]) & (rear <= positions[-1])
         )
         values = _moving_field(
-            coordinates,
+            positions,
             front,
-            np.full(times.size, self.front_load),
+            np.full(time.size, self.front_load, dtype=np.float64),
             active_front,
         )
         values += _moving_field(
-            coordinates,
+            positions,
             rear,
-            np.full(times.size, self.rear_load),
+            np.full(time.size, self.rear_load, dtype=np.float64),
             active_rear,
         )
-        return LoadHistory(coordinates, values, self.to_config())
+        return LoadHistory(time, positions, values, self.to_config())
 
 
 @dataclass(frozen=True)
 class RunnerLoad(Load):
-    """Highly idealized runner represented by successive half-sine contacts."""
+    """Successive stationary foot contacts along the position axis."""
 
     mass: float
     speed: float
@@ -160,44 +140,45 @@ class RunnerLoad(Load):
         duration = positive_float("contact_duration", self.contact_duration)
         if duration > 1.0 / frequency:
             raise ValueError("contact_duration cannot exceed the step period")
+        finite_float("start_position", self.start_position)
+        finite_float("start_time", self.start_time)
         positive_float("gravity", self.gravity)
 
-    def generate(
+    def _generate(
         self,
-        system: ExcitationModel,
         time: FloatArray,
+        positions: FloatArray,
         rng: np.random.Generator,
     ) -> LoadHistory:
         del rng
-        times = validate_time(time)
-        coordinates = system.excitation_coordinates
-        if not coordinates[0] <= self.start_position <= coordinates[-1]:
-            raise ValueError("start_position must lie on the system")
+        if not positions[0] <= self.start_position <= positions[-1]:
+            raise ValueError("start_position must lie on the supplied position axis")
         direction = float(np.sign(self.speed))
         period = 1.0 / self.step_frequency
         step_length = abs(self.speed) * period
         available = (
-            coordinates[-1] - self.start_position
+            positions[-1] - self.start_position
             if direction > 0.0
-            else self.start_position - coordinates[0]
+            else self.start_position - positions[0]
         )
-        values = np.zeros((coordinates.size, times.size), dtype=np.float64)
+        values = np.zeros((positions.size, time.size), dtype=np.float64)
         first_distance = 0.5 * step_length
         if first_distance > available:
-            return LoadHistory(coordinates, values, self.to_config())
+            return LoadHistory(time, positions, values, self.to_config())
+
         contacts = int(np.floor((available - first_distance) / step_length)) + 1
         impulse = self.mass * self.gravity / self.step_frequency
         peak = np.pi * impulse / (2.0 * self.contact_duration)
         for contact in range(contacts):
             distance = (contact + 0.5) * step_length
-            position = self.start_position + direction * distance
+            contact_position = self.start_position + direction * distance
             center = self.start_time + distance / abs(self.speed)
             phase = (
-                times - (center - 0.5 * self.contact_duration)
+                time - (center - 0.5 * self.contact_duration)
             ) / self.contact_duration
             active = (phase >= 0.0) & (phase <= 1.0)
-            profile = np.zeros(times.size, dtype=np.float64)
+            profile = np.zeros(time.size, dtype=np.float64)
             profile[active] = peak * np.sin(np.pi * phase[active])
-            positions = np.full(times.size, position, dtype=np.float64)
-            values += _moving_field(coordinates, positions, profile, active)
-        return LoadHistory(coordinates, values, self.to_config())
+            track = np.full(time.size, contact_position, dtype=np.float64)
+            values += _moving_field(positions, track, profile, active)
+        return LoadHistory(time, positions, values, self.to_config())

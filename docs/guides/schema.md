@@ -9,6 +9,7 @@ sampled parameters, targets, and provenance under stable array paths.
 
 ```text
 time
+positions
 signal
 clean_signal
 response/
@@ -22,10 +23,8 @@ system/
 modal/
   frequencies_hz
   mode_shapes
-  positions
 load/
   force
-  coordinates
   values
 parameters/
   <normalized parameter name>
@@ -35,17 +34,18 @@ metadata/
   seed
 ```
 
-`time` is shared by all samples. Every other array has a leading sample
-dimension in `StructuralDataset` storage.
+`time` and `positions` are shared by all samples. Every other array has a
+leading sample dimension in `StructuralDataset` storage.
 
 ## Core shapes
 
 Let `N` be samples, `S` sensors, `T` time points, `D` generalized coordinates,
-`M` modes, `P` mode-shape positions, and `L` load coordinates.
+`M` modes, and `P` positions.
 
 | Path | Shape |
 | --- | --- |
 | `time` | `(T,)` |
+| `positions` | `(P,)` |
 | `signal` | `(N, S, T)` |
 | `clean_signal` | `(N, S, T)` |
 | `response/displacement` | `(N, D, T)` |
@@ -56,23 +56,21 @@ Let `N` be samples, `S` sensors, `T` time points, `D` generalized coordinates,
 | `system/stiffness_matrix` | `(N, D, D)` |
 | `modal/frequencies_hz` | `(N, M)` |
 | `modal/mode_shapes` | `(N, M, P)` |
-| `modal/positions` | `(N, P)` |
 | `load/force` | `(N, D, T)` |
-| `load/coordinates` | `(N, L)` |
-| `load/values` | `(N, L, T)` |
+| `load/values` | `(N, P, T)` |
 | `metadata/seed` | `(N,)` |
 
 All samples in one dataset must have identical field names and shapes.
 
 ## Parameter and target names
 
-Variation names are normalized for storage:
+Trial parameter names are normalized for storage:
 
-| Recipe name | Parameter path | Target name |
+| Trial name | Parameter path | Target name |
 | --- | --- | --- |
 | `masses` | `parameters/masses` | `masses` |
 | `load.rms` | `parameters/load_rms` | `load_rms` |
-| `damage.severity` | `parameters/damage_severity` | `damage_severity` |
+| `stiffness_reduction` | `parameters/stiffness_reduction` | `stiffness_reduction` |
 
 Parameter arrays preserve their sampled shape after the leading sample
 dimension. Targets reference copied values under ML-friendly names.
@@ -83,9 +81,9 @@ Dataset-level metadata includes:
 
 - schema version and DynaResp package version;
 - sample count and root seed;
-- duration and sampling rate;
-- system, load, and sensor definitions;
-- the complete recipe;
+- caller-supplied time and position axes;
+- system-builder and load-builder identities;
+- sensor definitions and the generation specification;
 - mappings from logical parameter/target names to array paths;
 - stored array keys for Zarr-backed datasets.
 
@@ -98,17 +96,18 @@ Indexing converts storage paths into a structured sample:
 | `signal` | Measured sensor matrix |
 | `clean_signal` | Clean sensor matrix |
 | `time` | Shared time coordinate |
-| `target` | ML-friendly varied values |
+| `positions` | Shared position coordinate |
+| `target` | ML-friendly suggested or recorded values |
 | `system` | Matrices and physical properties |
-| `modal` | Frequencies, shapes, positions |
+| `modal` | Frequencies and shapes |
 | `load` | Generalized force and physical load history |
-| `metadata` | Index, seed, version, parameters, recipe |
+| `metadata` | Index, seed, version, parameters, generation definition |
 
 ```python
 sample = dataset[0]
 print(sample.system["mass_matrix"])
 print(sample.modal["frequencies_hz"])
-print(sample.metadata["recipe"])
+print(sample.metadata["generation"])
 ```
 
 ## Zarr storage behavior

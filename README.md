@@ -40,26 +40,29 @@ pip install "dynaresp[torch]"
 ## One simulation
 
 ```python
-from dynaresp import loads, sensors, systems
+import numpy as np
 
-system = systems.ShearBuilding(
+import dynaresp as dr
+
+dr.set_time_axis(np.arange(1000) / 100)
+dr.set_position_axis(np.arange(3))
+
+system = dr.systems.ShearBuilding(
     masses=[1000, 900, 800],
     stiffnesses=[1e6, 8e5, 6e5],
     damping_ratio=0.02,
 )
 
 result = system.simulate(
-    load=loads.WhiteNoise(dof=0, rms=10),
+    load=dr.loads.WhiteNoise(position=0, rms=10),
     sensors=[
-        sensors.Accelerometer(position=0),
-        sensors.Accelerometer(position=1),
-        sensors.Accelerometer(
+        dr.sensors.Accelerometer(position=0),
+        dr.sensors.Accelerometer(position=1),
+        dr.sensors.Accelerometer(
             position=2,
-            noise=sensors.GaussianNoise(snr_db=30),
+            noise=dr.sensors.GaussianNoise(snr_db=30),
         ),
     ],
-    duration=10,
-    sampling_rate=100,
     seed=42,
 )
 
@@ -76,9 +79,14 @@ physical coordinates along the span.
 ## Beams and moving loads
 
 ```python
-from dynaresp import CantileverBeam, loads, sensors
+import numpy as np
 
-beam = CantileverBeam(
+import dynaresp as dr
+
+dr.set_time_axis(np.arange(600) / 200)
+dr.set_position_axis(np.linspace(0, 5, 101))
+
+beam = dr.Beam(
     length=5,
     material="steel",
     section=("rectangular", 0.1, 0.02),
@@ -87,42 +95,57 @@ beam = CantileverBeam(
 )
 
 result = beam.simulate(
-    load=loads.TwoWheelLoad(
+    load=dr.loads.TwoWheelLoad(
         front_load=-4000,
         rear_load=-3500,
         speed=2.5,
         wheel_spacing=1.2,
     ),
-    sensors=[sensors.Accelerometer(position=2.5)],
-    duration=3,
-    sampling_rate=200,
+    sensors=[dr.sensors.Accelerometer(position=2.5)],
 )
 ```
 
-All point-load classes use the same public API for MDOF systems and beams.
-Loads produce physical space-time histories; the solver performs beam shape
-function and modal projection internally.
-
-The first continuous-system family includes `CantileverBeam`,
-`SimplySupportedBeam`, `FixedFixedBeam`, `FixedPinnedBeam`, and `FreeFreeBeam`.
+Every load receives the same caller-supplied `time` and `positions` axes and
+returns a complete space-time field. `Beam` is the only beam model; it is
+uniform, simply supported, and assembled from bending elements. The solver performs its modal
+projection after the load field has been generated.
 
 ## Generate a dataset
 
 ```python
-from dynaresp import LogUniform, Uniform
+import numpy as np
 
-dataset = system.generate_dataset(
+import dynaresp as dr
+
+dr.set_time_axis(np.arange(1000) / 100)
+dr.set_position_axis(np.arange(3))
+
+
+def build_system(trial: dr.Trial) -> dr.ShearBuilding:
+    masses = [trial.suggest_float(f"mass_{floor}", 800, 1200) for floor in range(3)]
+    stiffnesses = [
+        trial.suggest_float(f"stiffness_{floor}", 5e5, 2e6, log=True)
+        for floor in range(3)
+    ]
+    return dr.ShearBuilding(
+        masses=masses,
+        stiffnesses=stiffnesses,
+        damping_ratio=trial.suggest_float("damping_ratio", 0.005, 0.03),
+    )
+
+
+def build_load(trial: dr.Trial) -> dr.loads.WhiteNoise:
+    return dr.loads.WhiteNoise(
+        position=0,
+        rms=trial.suggest_float("load_rms", 5, 20, log=True),
+    )
+
+
+dataset = dr.generate_dataset(
     n_samples=10_000,
-    vary={
-        "masses": Uniform(800, 1200),
-        "stiffnesses": LogUniform(5e5, 2e6),
-        "damping_ratio": Uniform(0.005, 0.03),
-        "load.rms": Uniform(5, 20),
-    },
-    load=loads.WhiteNoise(dof=0, rms=10),
-    sensors=[sensors.Accelerometer(position=i) for i in range(3)],
-    duration=10,
-    sampling_rate=100,
+    system_builder=build_system,
+    load_builder=build_load,
+    sensors=[dr.sensors.Accelerometer(position=i) for i in range(3)],
     output="data/shear-building.zarr",
     seed=42,
     workers=4,
@@ -133,20 +156,6 @@ When `output` is provided, samples are written incrementally to Zarr and are
 not accumulated in RAM. Every sample seed is derived only from the dataset seed
 and sample index, so generated values are identical for `workers=1` and
 `workers=16`.
-
-Recipes are plain configuration data and can be reconstructed through the
-package factory:
-
-```python
-from dynaresp import factory
-
-config = dataset.metadata["recipe"]
-restored_recipe = factory.create_recipe(config)
-```
-
-`ComponentFactory` keeps concrete construction in one place. Its public type
-registries can be extended by applications that provide compatible custom
-systems, loads, sensors, or measurement effects.
 
 ```python
 from dynaresp import StructuralDataset
@@ -162,16 +171,26 @@ print(sample.modal["frequencies_hz"])
 print(sample.metadata["seed"])
 ```
 
-Beam damage is varied through `damage.position` and `damage.severity`. Damage
-is modeled as a local elemental bending-stiffness reduction and that assumption
-is stored in the recipe metadata.
+Local damage is defined directly on the beam by mapping zero-based element
+indices to fractional stiffness reductions:
+
+```python
+damaged = dr.Beam(
+    length=5,
+    material="steel",
+    section=("rectangular", 0.1, 0.02),
+    n_elements=20,
+    n_modes=6,
+    stiffness_reductions={8: 0.25},
+)
+```
 
 ## Machine-learning views
 
 ```python
 torch_dataset = dataset.to_torch(
     inputs="signal",
-    targets="damage_severity",
+    targets="stiffness_reduction",
     extras=["frequencies", "stiffness_matrix"],
 )
 
@@ -203,17 +222,12 @@ Pages workflow builds both Markdown pages and the notebook online.
 ## Tutorial notebooks
 
 The [notebook tutorial series](examples/notebooks/README.md) exercises the
-complete public workflow in six focused steps:
-
-[Open the complete interactive tour in Molab](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/main/examples/marimo/dynaresp_explorer.py),
-or use the focused Jupyter notebooks below.
+public workflow in four focused steps:
 
 1. [Structural systems and modes](examples/notebooks/01_systems_and_modes.ipynb)
 2. [Loads in space and time](examples/notebooks/02_loads.ipynb)
 3. [Simulation and sensors](examples/notebooks/03_simulation_and_sensors.ipynb)
 4. [Reproducible datasets and adapters](examples/notebooks/04_datasets.ipynb)
-5. [Configuration and factories](examples/notebooks/05_configuration_and_factories.ipynb)
-6. [BeamDamage benchmark](examples/notebooks/06_beam_damage_benchmark.ipynb)
 
 ```bash
 uv sync --group notebooks
@@ -227,7 +241,7 @@ uses fixed random seeds, and runs from top to bottom.
 
 - Inputs use a consistent unit system; DynaResp does not perform unit conversion.
 - Dynamics are linear and time invariant within one sample.
-- Beams use Euler--Bernoulli elements followed by modal reduction.
+- Beams use two-node bending elements followed by modal reduction.
 - Moving wheels are prescribed forces, not coupled vehicle--bridge interaction.
 - Runner contacts are a deliberately idealized sequence of half-sine impulses.
 - Sensor effects alter measurements only; `clean_signal` remains available.

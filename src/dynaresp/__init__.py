@@ -1,44 +1,33 @@
 """Synthetic structural-dynamics datasets with complete physical ground truth."""
 
 from . import datasets, loads, sensors, systems
-from .datasets import DatasetRecipe, StructuralDataset, StructuralSample
-from .distributions import Choice, Distribution, LogUniform, Normal, Uniform
-from .factory import ComponentFactory, factory
-from .simulation import SimulationResult, TimeGrid
+from .axes import set_position_axis, set_time_axis
+from .datasets import (
+    StructuralDataset,
+    StructuralSample,
+    Trial,
+    generate_dataset,
+)
+from .simulation import SimulationResult
 from .systems import (
-    CantileverBeam,
-    Damage,
-    FixedFixedBeam,
-    FixedPinnedBeam,
-    FreeFreeBeam,
+    Beam,
     MDOFSystem,
     ShearBuilding,
-    SimplySupportedBeam,
 )
 
 __all__ = [
-    "CantileverBeam",
-    "Choice",
-    "ComponentFactory",
-    "Damage",
-    "DatasetRecipe",
-    "Distribution",
-    "FixedFixedBeam",
-    "FixedPinnedBeam",
-    "FreeFreeBeam",
-    "LogUniform",
+    "Beam",
     "MDOFSystem",
-    "Normal",
     "ShearBuilding",
-    "SimplySupportedBeam",
     "SimulationResult",
     "StructuralDataset",
     "StructuralSample",
-    "TimeGrid",
-    "Uniform",
+    "Trial",
     "datasets",
-    "factory",
+    "generate_dataset",
     "loads",
     "sensors",
+    "set_position_axis",
+    "set_time_axis",
     "systems",
 ]

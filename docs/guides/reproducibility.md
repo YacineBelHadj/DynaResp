@@ -30,9 +30,24 @@ scheduling does not affect values.
 
 ```python
 import numpy as np
+import dynaresp as dr
 
-serial = recipe.generate(n_samples=100, seed=42, workers=1)
-parallel = recipe.generate(n_samples=100, seed=42, workers=8)
+serial = dr.generate_dataset(
+    n_samples=100,
+    system_builder=build_system,
+    load_builder=build_load,
+    sensors=sensor_layout,
+    seed=42,
+    workers=1,
+)
+parallel = dr.generate_dataset(
+    n_samples=100,
+    system_builder=build_system,
+    load_builder=build_load,
+    sensors=sensor_layout,
+    seed=42,
+    workers=8,
+)
 
 np.testing.assert_array_equal(serial.signal, parallel.signal)
 ```
@@ -43,26 +58,27 @@ Every dataset stores:
 
 - the root dataset seed;
 - one effective seed per sample;
-- the complete recipe configuration;
-- system, load, and sensor definitions;
+- system-builder and load-builder identities;
+- axes and sensor definitions;
+- all parameters suggested or recorded by the trial;
 - DynaResp package version and schema version.
 
-This is enough to audit how a sample was generated and reconstruct built-in
-components through `ComponentFactory`.
+The builder source code remains part of the experiment and should be kept in
+version control with the dataset metadata.
 
 ## Reproducibility boundaries
 
 Exact reproduction assumes:
 
 - the same DynaResp, NumPy, and SciPy behavior;
-- the same recipe and input arrays;
+- the same builders, sensors, and axes;
 - deterministic user-provided callbacks;
 - a consistent floating-point platform;
 - unchanged custom component implementations.
 
-Custom callables can introduce external state, global randomness, file access,
-or version-dependent behavior. Prefer the supplied `rng` and record any
-external inputs separately.
+Builders can introduce external state, global randomness, file access, or
+version-dependent behavior. Prefer `trial.rng`, `trial.record`, and
+`ForceInput.rng`; record external inputs separately.
 
 ## Recommended practice
 
@@ -71,4 +87,4 @@ external inputs separately.
 3. Record the environment or lock file alongside important datasets.
 4. Use `ForceInput.rng` inside custom loads instead of `np.random` globals.
 5. Compare serial and parallel generation in tests for custom components.
-6. Treat recipe changes as dataset-version changes.
+6. Treat builder changes as dataset-version changes.

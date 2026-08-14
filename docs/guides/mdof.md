@@ -7,11 +7,11 @@ parameterization, or validated mass, damping, and stiffness matrices.
 
 ## Choose a construction method
 
-| Method | Best for | Variable parameters |
-| --- | --- | --- |
-| `ShearBuilding` | Story-based building models | Masses, stiffnesses, damping ratio |
-| `MDOFSystem.attach_mass()` | Explicit spring-mass topologies | Fixed after assembly |
-| `MDOFSystem(M, C, K)` | Imported or externally assembled matrices | Full matrices |
+| Method | Best for |
+| --- | --- |
+| `ShearBuilding` | Story-based building models |
+| `MDOFSystem.attach_mass()` | Explicit spring-mass topologies |
+| `MDOFSystem(M, C, K)` | Imported or externally assembled matrices |
 
 All three implement the same `StructuralSystem` interface and can use the same
 loads, sensors, simulation engine, and dataset workflow.
@@ -38,26 +38,11 @@ from the requested damping ratio.
 
 ```python
 mass, damping, stiffness = building.matrices()
-modal = building.modal_analysis()
+modal = building.modal_analysis([0, 1, 2])
 
 print(modal.frequencies_hz)
 print(modal.mode_shapes.shape)  # (3 modes, 3 DOFs)
 ```
-
-### Vary physical parameters
-
-`ShearBuilding` exposes three dataset parameters:
-
-```python
-varied = building.with_parameters(
-    {
-        "masses": [1050.0, 920.0, 790.0],
-        "damping_ratio": 0.015,
-    }
-)
-```
-
-The original object is not modified.
 
 ## Attach masses explicitly
 
@@ -86,10 +71,8 @@ system.attach_mass(
 mass and stiffness must be positive. `attach_mass()` returns the same system,
 so calls may be chained.
 
-!!! note "Dataset variation"
-    Incrementally assembled systems preserve their attachment definitions, but
-    their individual attachment values are not currently variable parameters.
-    Use `ShearBuilding` or direct matrices when those values must vary.
+For dataset generation, construct the complete attachment topology inside the
+system builder. No special parameter-registration interface is required.
 
 ## Direct matrices
 
@@ -119,7 +102,8 @@ Validation is performed at construction:
 - `K` must be positive semidefinite;
 - labels must contain one non-empty value per DOF.
 
-Direct systems can vary `M`, `C`, and `K` through dataset recipes.
+For a dataset, the system builder may assemble or import new `M`, `C`, and `K`
+arrays for every trial.
 
 ## Coordinates, loads, and sensors
 
@@ -128,7 +112,8 @@ MDOF coordinates are zero-based integer indices:
 ```python
 from dynaresp import loads, sensors
 
-load = loads.Harmonic(dof=0, amplitude=10.0, frequency=2.0)
+positions = np.arange(system.ndof)
+load = loads.Harmonic(position=0, amplitude=10.0, frequency=2.0)
 layout = [sensors.Accelerometer(position=index) for index in range(system.ndof)]
 ```
 

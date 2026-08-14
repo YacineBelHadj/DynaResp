@@ -1,10 +1,11 @@
-"""Euler--Bernoulli beams with hidden finite-element/modal discretization."""
+"""A simply supported beam assembled from bending elements."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
+from numbers import Integral
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -37,36 +38,14 @@ def _section_properties(section: tuple[object, ...]) -> tuple[float, float]:
 
 
 @dataclass(frozen=True)
-class Damage:
-    """Localized elemental bending-stiffness reduction."""
-
-    position: float | None = None
-    severity: float = 0.0
-
-    def validate(self, length: float) -> None:
-        if not np.isfinite(self.severity) or not 0.0 <= self.severity < 1.0:
-            raise ValueError("damage severity must satisfy 0 <= severity < 1")
-        if self.position is None:
-            if self.severity != 0.0:
-                raise ValueError(
-                    "damage position is required when severity is non-zero"
-                )
-            return
-        if not np.isfinite(self.position) or not 0.0 <= self.position <= length:
-            raise ValueError("damage position must lie on the beam")
-
-
-@dataclass(frozen=True)
 class _ReducedModel:
     frequencies_hz: FloatArray
     modes: FloatArray
     free_dofs: FloatArray
 
 
-class BeamSystem(StructuralSystem):
-    """A beam whose discretization and modal projection remain internal."""
-
-    boundary = "simply_supported"
+class Beam(StructuralSystem):
+    """A uniform, simply supported finite-element beam."""
 
     def __init__(
         self,
@@ -81,7 +60,7 @@ class BeamSystem(StructuralSystem):
         damping_ratio: float = 0.02,
         n_elements: int = 20,
         n_modes: int = 8,
-        damage: Damage | None = None,
+        stiffness_reductions: Mapping[int, float] | None = None,
     ) -> None:
         self.length = positive_float("length", length)
 
@@ -129,35 +108,58 @@ class BeamSystem(StructuralSystem):
             raise ValueError("n_modes must be positive")
         self.n_elements = n_elements
         self.n_modes = n_modes
-        self.damage = damage or Damage()
-        self.damage.validate(self.length)
+        self._stiffness_reductions = self._validate_reductions(stiffness_reductions)
 
         if self.n_modes > self._free_indices().size:
             raise ValueError("n_modes exceeds the unconstrained beam DOFs")
+
+    def _validate_reductions(
+        self,
+        reductions: Mapping[int, float] | None,
+    ) -> dict[int, float]:
+        if reductions is None:
+            return {}
+        if not isinstance(reductions, Mapping):
+            raise TypeError("stiffness_reductions must map element indices to values")
+
+        validated: dict[int, float] = {}
+        for raw_element, raw_reduction in reductions.items():
+            if isinstance(raw_element, bool) or not isinstance(raw_element, Integral):
+                raise TypeError("stiffness reduction element indices must be integers")
+            element = int(raw_element)
+            if not 0 <= element < self.n_elements:
+                raise ValueError(
+                    "stiffness reduction element indices must satisfy "
+                    "0 <= index < n_elements"
+                )
+            reduction = float(raw_reduction)
+            if not np.isfinite(reduction) or not 0.0 <= reduction < 1.0:
+                raise ValueError("stiffness reductions must satisfy 0 <= value < 1")
+            validated[element] = reduction
+        return dict(sorted(validated.items()))
 
     @property
     def ndof(self) -> int:
         return self.n_modes
 
     @property
-    def excitation_coordinates(self) -> FloatArray:
-        return np.linspace(0.0, self.length, self.n_elements + 1, dtype=np.float64)
+    def element_length(self) -> float:
+        """Length of each uniform element."""
+        return self.length / self.n_elements
 
     @property
-    def node_positions(self) -> FloatArray:
-        return self.excitation_coordinates
+    def element_edges(self) -> FloatArray:
+        """Physical coordinates of the element boundaries."""
+        return np.linspace(0.0, self.length, self.n_elements + 1)
+
+    @property
+    def stiffness_reductions(self) -> dict[int, float]:
+        """Fractional stiffness reduction keyed by zero-based element index."""
+        return self._stiffness_reductions.copy()
 
     def _fixed_indices(self) -> tuple[int, ...]:
         last_displacement = 2 * self.n_elements
-        last_rotation = last_displacement + 1
-        fixed: dict[str, tuple[int, ...]] = {
-            "cantilever": (0, 1),
-            "simply_supported": (0, last_displacement),
-            "fixed_fixed": (0, 1, last_displacement, last_rotation),
-            "fixed_pinned": (0, 1, last_displacement),
-            "free_free": (),
-        }
-        return fixed[self.boundary]
+        return 0, last_displacement
 
     def _free_indices(self) -> FloatArray:
         all_indices = np.arange(2 * (self.n_elements + 1), dtype=np.int64)
@@ -168,7 +170,7 @@ class BeamSystem(StructuralSystem):
         size = 2 * (self.n_elements + 1)
         mass = np.zeros((size, size), dtype=np.float64)
         stiffness = np.zeros_like(mass)
-        element_length = self.length / self.n_elements
+        element_length = self.element_length
         element_mass = (
             self.density
             * self.area
@@ -214,19 +216,10 @@ class BeamSystem(StructuralSystem):
             dtype=np.float64,
         )
 
-        damaged_element: int | None = None
-        if self.damage.position is not None:
-            damaged_element = min(
-                int(self.damage.position / element_length),
-                self.n_elements - 1,
-            )
-
         for element in range(self.n_elements):
-            reduction = (
-                1.0 - self.damage.severity if element == damaged_element else 1.0
-            )
+            stiffness_factor = 1.0 - self._stiffness_reductions.get(element, 0.0)
             element_stiffness = (
-                reduction
+                stiffness_factor
                 * self.young_modulus
                 * self.second_moment
                 / element_length**3
@@ -281,7 +274,7 @@ class BeamSystem(StructuralSystem):
         converted = float(position)
         if not np.isfinite(converted) or not 0.0 <= converted <= self.length:
             raise ValueError("position must lie on the beam")
-        element_length = self.length / self.n_elements
+        element_length = self.element_length
         element = min(int(converted / element_length), self.n_elements - 1)
         local = (converted - element * element_length) / element_length
         shapes = np.asarray(
@@ -302,24 +295,8 @@ class BeamSystem(StructuralSystem):
         free = self._reduced.free_dofs.astype(np.int64)
         return np.asarray(full[free] @ self._reduced.modes, dtype=np.float64)
 
-    def project_load(self, coordinates: ArrayLike, values: ArrayLike) -> FloatArray:
-        locations = np.asarray(coordinates, dtype=np.float64)
-        force = np.asarray(values, dtype=np.float64)
-        if locations.ndim != 1 or force.ndim != 2 or force.shape[0] != locations.size:
-            raise ValueError("load values must have one row per physical coordinate")
-        if not np.all(np.isfinite(force)):
-            raise ValueError("load values must be finite")
-        projected = np.zeros((self.n_modes, force.shape[1]), dtype=np.float64)
-        for row, location in enumerate(locations):
-            projected += self.observation_vector(float(location))[:, None] * force[row]
-        return projected
-
-    def modal_analysis(self, positions: ArrayLike | None = None) -> ModalProperties:
-        locations = (
-            np.linspace(0.0, self.length, 101, dtype=np.float64)
-            if positions is None
-            else np.asarray(positions, dtype=np.float64)
-        )
+    def modal_analysis(self, positions: ArrayLike) -> ModalProperties:
+        locations = np.asarray(positions, dtype=np.float64)
         if locations.ndim != 1 or locations.size == 0:
             raise ValueError("positions must be a non-empty vector")
         shapes = np.stack(
@@ -331,75 +308,18 @@ class BeamSystem(StructuralSystem):
             positions=locations.copy(),
         )
 
-    def parameter_shape(self, name: str) -> tuple[int, ...]:
-        if name in {
-            "length",
-            "young_modulus",
-            "density",
-            "area",
-            "second_moment",
-            "damping_ratio",
-            "damage.position",
-            "damage.severity",
-        }:
-            return ()
-        raise KeyError(f"unknown beam parameter {name!r}")
-
-    def with_parameters(self, parameters: Mapping[str, object]) -> BeamSystem:
-        allowed = {
-            "length",
-            "young_modulus",
-            "density",
-            "area",
-            "second_moment",
-            "damping_ratio",
-            "damage.position",
-            "damage.severity",
-        }
-        unknown = set(parameters) - allowed
-        if unknown:
-            raise KeyError(f"unknown beam parameters: {sorted(unknown)}")
-        damage = Damage(
-            position=(
-                self.damage.position
-                if "damage.position" not in parameters
-                else float(
-                    np.asarray(parameters["damage.position"], dtype=np.float64).item()
-                )
-            ),
-            severity=float(
-                np.asarray(
-                    parameters.get("damage.severity", self.damage.severity),
-                    dtype=np.float64,
-                ).item()
-            ),
-        )
-        return type(self)(
-            length=positive_float("length", parameters.get("length", self.length)),
-            young_modulus=positive_float(
-                "young_modulus", parameters.get("young_modulus", self.young_modulus)
-            ),
-            density=positive_float("density", parameters.get("density", self.density)),
-            area=positive_float("area", parameters.get("area", self.area)),
-            second_moment=positive_float(
-                "second_moment",
-                parameters.get("second_moment", self.second_moment),
-            ),
-            damping_ratio=float(
-                np.asarray(
-                    parameters.get("damping_ratio", self.damping_ratio),
-                    dtype=np.float64,
-                ).item()
-            ),
-            n_elements=self.n_elements,
-            n_modes=self.n_modes,
-            damage=damage,
-        )
-
     def to_config(self) -> dict[str, object]:
+        reductions = [
+            {
+                "element": element,
+                "start": element * self.element_length,
+                "end": (element + 1) * self.element_length,
+                "reduction": reduction,
+            }
+            for element, reduction in self._stiffness_reductions.items()
+        ]
         return {
-            "type": type(self).__name__,
-            "boundary": self.boundary,
+            "type": "Beam",
             "length": self.length,
             "young_modulus": self.young_modulus,
             "density": self.density,
@@ -408,39 +328,5 @@ class BeamSystem(StructuralSystem):
             "damping_ratio": self.damping_ratio,
             "n_elements": self.n_elements,
             "n_modes": self.n_modes,
-            "damage": {
-                "position": self.damage.position,
-                "severity": self.damage.severity,
-                "model": "single_element_stiffness_reduction",
-            },
+            "stiffness_reductions": reductions,
         }
-
-
-class CantileverBeam(BeamSystem):
-    """Clamped-free Euler--Bernoulli beam."""
-
-    boundary = "cantilever"
-
-
-class SimplySupportedBeam(BeamSystem):
-    """Pinned-pinned Euler--Bernoulli beam."""
-
-    boundary = "simply_supported"
-
-
-class FixedFixedBeam(BeamSystem):
-    """Clamped-clamped Euler--Bernoulli beam."""
-
-    boundary = "fixed_fixed"
-
-
-class FixedPinnedBeam(BeamSystem):
-    """Clamped-pinned Euler--Bernoulli beam."""
-
-    boundary = "fixed_pinned"
-
-
-class FreeFreeBeam(BeamSystem):
-    """Unconstrained Euler--Bernoulli beam, including rigid-body modes."""
-
-    boundary = "free_free"

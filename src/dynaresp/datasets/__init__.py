@@ -1,15 +1,13 @@
-"""Dataset recipes, samples, storage, and predefined benchmarks."""
+"""Dataset generation, samples, storage, and predefined benchmarks."""
 
 from .core import StructuralDataset, StructuralSample
+from .generation import Trial, generate_dataset
 from .predefined import BeamDamage
-from .realization import Realization, RealizationFactory
-from .recipe import DatasetRecipe
 
 __all__ = [
     "BeamDamage",
-    "DatasetRecipe",
-    "Realization",
-    "RealizationFactory",
     "StructuralDataset",
     "StructuralSample",
+    "Trial",
+    "generate_dataset",
 ]

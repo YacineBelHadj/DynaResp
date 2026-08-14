@@ -2,6 +2,40 @@
 
 All notable changes to DynaResp are documented in this file.
 
+## 0.3.0 - 2026-08-14
+
+### Added
+
+- Process-wide `set_time_axis` and `set_position_axis` settings, with explicit
+  call arguments available as overrides.
+- Space-time moving-load models for a single moving force, two wheels, and an
+  idealized runner.
+- Seeded `Trial` builders for defining systems and loads programmatically
+  during dataset generation.
+- Per-element beam stiffness reductions and physical `element_edges` for
+  locating those reductions.
+
+### Changed
+
+- Renamed the public beam model to `Beam` and kept its finite-element bending
+  formulation behind one focused API.
+- Made every load generate the same `(position, time)` force field and moved
+  generalized or modal projection into the simulation solver.
+- Replaced recipe-driven dataset generation with explicit `system_builder`,
+  `load_builder`, sensors, and axes.
+- Reduced the documentation to four tutorial notebooks plus one executable
+  documentation notebook, all using the public API.
+- Simplified the package surface and stored dataset generation metadata.
+
+### Removed
+
+- Distribution specifications, realization recipes, component factories, and
+  their configuration hierarchy.
+- Unused half-sine, blast, Ricker, and Gaussian pulse load classes.
+- The marimo explorer and redundant configuration and benchmark notebooks.
+- The `EulerBernoulliBeam`, `damage_position`, and `damage_severity` public
+  names; use `Beam(stiffness_reductions={element: reduction})` instead.
+
 ## 0.2.0 - 2026-08-11
 
 ### Added

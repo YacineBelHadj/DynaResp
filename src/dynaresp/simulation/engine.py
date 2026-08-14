@@ -6,41 +6,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy import linalg, signal
 
+from dynaresp.axes import resolve_position_axis, resolve_time_axis
 from dynaresp.loads import Load
 from dynaresp.sensors import Sensor
 from dynaresp.systems import StructuralSystem
 from dynaresp.types import FloatArray
-from dynaresp.validation import positive_float
-
-
-@dataclass(frozen=True)
-class TimeGrid:
-    """Uniform simulation time defined by duration and sampling rate."""
-
-    duration: float
-    sampling_rate: float
-
-    def __post_init__(self) -> None:
-        duration = positive_float("duration", self.duration)
-        sampling_rate = positive_float("sampling_rate", self.sampling_rate)
-        if round(duration * sampling_rate) < 2:
-            raise ValueError(
-                "duration and sampling_rate must produce at least two samples"
-            )
-        object.__setattr__(self, "duration", duration)
-        object.__setattr__(self, "sampling_rate", sampling_rate)
-
-    @property
-    def sample_count(self) -> int:
-        """Number of equally spaced samples in this grid."""
-        return round(self.duration * self.sampling_rate)
-
-    @property
-    def values(self) -> FloatArray:
-        """Materialize the time coordinate."""
-        return np.arange(self.sample_count, dtype=np.float64) / self.sampling_rate
 
 
 @dataclass(frozen=True)
@@ -48,20 +21,19 @@ class SimulationResult:
     """Measured signals together with the complete generating physics."""
 
     time: FloatArray
+    positions: FloatArray
     signal: FloatArray
     clean_signal: FloatArray
     displacement: FloatArray
     velocity: FloatArray
     acceleration: FloatArray
     force: FloatArray
-    load_coordinates: FloatArray
     load_values: FloatArray
     mass_matrix: FloatArray
     damping_matrix: FloatArray
     stiffness_matrix: FloatArray
     frequencies: FloatArray
     mode_shapes: FloatArray
-    mode_shape_positions: FloatArray
     system_properties: dict[str, object]
     load_properties: dict[str, object]
     sensor_properties: tuple[dict[str, object], ...]
@@ -114,13 +86,25 @@ def _solve(
     )
 
 
+def _project_load(
+    system: StructuralSystem,
+    positions: FloatArray,
+    values: FloatArray,
+) -> FloatArray:
+    """Project a physical space-time load into solver coordinates."""
+    projection = np.column_stack(
+        [system.observation_vector(float(position)) for position in positions]
+    )
+    return np.asarray(projection @ values, dtype=np.float64)
+
+
 def simulate(
     *,
     system: StructuralSystem,
     load: Load,
     sensors: Sequence[Sensor],
-    duration: float,
-    sampling_rate: float,
+    time: ArrayLike | None = None,
+    positions: ArrayLike | None = None,
     seed: int | None = None,
     _rng: np.random.Generator | None = None,
 ) -> SimulationResult:
@@ -133,12 +117,13 @@ def simulate(
     if any(not isinstance(sensor_item, Sensor) for sensor_item in sensor_items):
         raise TypeError("sensors must contain Sensor objects")
 
-    time = TimeGrid(duration, sampling_rate).values
+    time_axis = resolve_time_axis(time)
+    position_axis = resolve_position_axis(positions)
     rng = np.random.default_rng(seed) if _rng is None else _rng
     load_seed = int(rng.integers(0, np.iinfo(np.uint64).max, dtype=np.uint64))
-    history = load.generate(system, time, np.random.default_rng(load_seed))
-    force = system.project_load(history.coordinates, history.values)
-    displacement, velocity, acceleration = _solve(system, force, time)
+    history = load.generate(time_axis, position_axis, seed=load_seed)
+    force = _project_load(system, position_axis, history.values)
+    displacement, velocity, acceleration = _solve(system, force, time_axis)
     responses = {
         "displacement": displacement,
         "velocity": velocity,
@@ -162,27 +147,26 @@ def simulate(
         clean_rows.append(clean)
         measured_rows.append(measured)
 
-    empty = np.empty((0, time.size), dtype=np.float64)
+    empty = np.empty((0, time_axis.size), dtype=np.float64)
     clean_signal = np.stack(clean_rows) if clean_rows else empty.copy()
     measured_signal = np.stack(measured_rows) if measured_rows else empty.copy()
     mass, damping, stiffness = system.matrices()
-    modal = system.modal_analysis()
+    modal = system.modal_analysis(position_axis)
     return SimulationResult(
-        time=time,
+        time=time_axis,
+        positions=position_axis,
         signal=np.asarray(measured_signal, dtype=np.float64),
         clean_signal=np.asarray(clean_signal, dtype=np.float64),
         displacement=displacement,
         velocity=velocity,
         acceleration=acceleration,
         force=force,
-        load_coordinates=history.coordinates.copy(),
         load_values=history.values.copy(),
         mass_matrix=mass,
         damping_matrix=damping,
         stiffness_matrix=stiffness,
         frequencies=modal.frequencies_hz,
         mode_shapes=modal.mode_shapes,
-        mode_shape_positions=modal.positions,
         system_properties=system.to_config(),
         load_properties=history.description,
         sensor_properties=tuple(item.to_config() for item in sensor_items),

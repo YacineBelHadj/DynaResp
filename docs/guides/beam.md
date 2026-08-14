@@ -1,44 +1,14 @@
-# Beam systems
+# Finite-element beam
 
-<p class="lead">
-Model uniform Euler-Bernoulli beams in physical coordinates while DynaResp
-handles finite-element assembly and modal reduction internally.
-</p>
-
-## Boundary conditions
-
-| Class | Boundary condition | Constrained ends |
-| --- | --- | --- |
-| `CantileverBeam` | Clamped-free | Left displacement and rotation |
-| `SimplySupportedBeam` | Pinned-pinned | Displacement at both ends |
-| `FixedFixedBeam` | Clamped-clamped | Displacement and rotation at both ends |
-| `FixedPinnedBeam` | Clamped-pinned | Left displacement/rotation, right displacement |
-| `FreeFreeBeam` | Unconstrained | None; includes rigid-body modes |
+DynaResp contains one beam model: a uniform, simply supported
+`Beam` assembled from equal-length bending elements.
 
 ```python
-from dynaresp import CantileverBeam
+import numpy as np
 
-beam = CantileverBeam(
-    length=5.0,
-    young_modulus=210.0e9,
-    density=7850.0,
-    area=0.002,
-    second_moment=6.67e-8,
-    damping_ratio=0.01,
-    n_elements=20,
-    n_modes=6,
-)
-```
+import dynaresp as dr
 
-All physical properties must use one consistent unit system.
-
-## Materials and sections
-
-For common uniform sections, use a material and a geometric section instead of
-calculating area and second moment manually:
-
-```python
-beam = CantileverBeam(
+beam = dr.Beam(
     length=5.0,
     material="steel",
     section=("rectangular", 0.10, 0.02),
@@ -48,98 +18,48 @@ beam = CantileverBeam(
 )
 ```
 
-Built-in materials are `steel`, `aluminium`/`aluminum`, and `concrete`.
+Each node has a transverse displacement and a rotation. The implementation
+assembles the element mass and stiffness matrices, applies the two simple
+supports, and keeps the requested number of mass-normalized modes. There are
+no alternate beam classes or boundary-condition hierarchy.
 
-| Section | Definition |
-| --- | --- |
-| Rectangular | `("rectangular", width, height)` |
-| Circular | `("circular", diameter)` |
+`n_elements` controls the internal mesh. It is independent of the physical
+`positions` axis used by loads and sensors. Element indices start at zero, and
+their physical boundaries are available as `beam.element_edges`.
 
-Explicit `young_modulus`, `density`, `area`, or `second_moment` values override
-the corresponding material or section value.
-
-## Discretization and reduction
-
-`n_elements` controls the Euler-Bernoulli finite-element mesh.
-`n_modes` controls the number of retained mass-normalized modal coordinates.
-
-```mermaid
-flowchart LR
-    P[Physical beam properties] --> F[Finite-element M and K]
-    F --> B[Boundary constraints]
-    B --> E[Generalized eigenproblem]
-    E --> R[Reduced modal system]
-```
-
-The solver sees a reduced model:
+The caller chooses the physical axis used by loads, mode shapes, and the
+simulation result:
 
 ```python
-mass, damping, stiffness = beam.matrices()
-
-print(mass.shape)  # (n_modes, n_modes)
-print(beam.natural_frequencies)
-```
-
-The reduced mass matrix is the identity. Damping and stiffness are diagonal in
-the retained modal basis.
-
-!!! tip "Convergence"
-    Increase `n_elements` until the frequencies of interest stabilize. Then
-    choose `n_modes` to retain the frequency range needed by the load and
-    sampling rate.
-
-## Physical positions
-
-Beam loads and sensors use positions along `[0, length]`:
-
-```python
-from dynaresp import loads, sensors
+time = np.arange(600) / 200
+positions = np.linspace(0.0, beam.length, 101)
+dr.set_time_axis(time)
+dr.set_position_axis(positions)
 
 result = beam.simulate(
-    load=loads.Harmonic(position=2.5, amplitude=100.0, frequency=3.0),
-    sensors=[
-        sensors.DisplacementSensor(position=1.0),
-        sensors.Accelerometer(position=2.5),
-        sensors.Accelerometer(position=4.0),
-    ],
-    duration=5.0,
-    sampling_rate=200.0,
-    seed=7,
+    load=dr.loads.TwoWheelLoad(
+        front_load=-4000,
+        rear_load=-3500,
+        speed=2.5,
+        wheel_spacing=1.25,
+    ),
+    sensors=[dr.sensors.Accelerometer(position=2.5)],
 )
 ```
 
-Element shape functions map point forces and observations to the retained modal
-coordinates. Loads do not contain beam-specific projection logic.
-
-## Mode shapes at requested positions
+Optional local stiffness reduction is configured directly:
 
 ```python
-modal = beam.modal_analysis(positions=[0.0, 1.0, 2.5, 4.0, 5.0])
-
-print(modal.frequencies_hz.shape)  # (n_modes,)
-print(modal.mode_shapes.shape)  # (n_modes, 5 positions)
-```
-
-When positions are omitted, mode shapes are returned on a 101-point span grid.
-
-## Local damage model
-
-```python
-damaged = beam.with_parameters(
-    {
-        "damage.position": 1.5,
-        "damage.severity": 0.20,
-    }
+damaged = dr.Beam(
+    length=5.0,
+    material="steel",
+    section=("rectangular", 0.10, 0.02),
+    n_elements=20,
+    n_modes=6,
+    stiffness_reductions={6: 0.20, 7: 0.10},
 )
 ```
 
-The element containing `damage.position` receives a fractional bending-
-stiffness reduction. Severity must satisfy `0 <= severity < 1`.
-
-!!! warning "Interpretation"
-    This is a controlled synthetic-data parameterization, not a crack-
-    mechanics model. The stored recipe identifies it as
-    `single_element_stiffness_reduction`.
-
-Beam recipes can vary `length`, `young_modulus`, `density`, `area`,
-`second_moment`, `damping_ratio`, `damage.position`, and `damage.severity`.
+Here, element 6 loses 20% of its bending stiffness and element 7 loses 10%.
+Reductions must be between zero and one, excluding one. This is an idealized
+element-property change, not a crack-mechanics model.

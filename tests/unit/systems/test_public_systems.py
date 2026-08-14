@@ -46,11 +46,7 @@ def test_direct_mdof_and_shear_building_share_public_contract() -> None:
     )
 
     np.testing.assert_allclose(direct.K, shear.K)
-    assert direct.modal_analysis().mode_shapes.shape == (2, 2)
-    assert shear.parameter_shape("masses") == (2,)
-    varied = shear.with_parameters({"damping_ratio": 0.05})
-    assert varied.damping_ratio == 0.05
-    np.testing.assert_allclose(varied.M, shear.M)
+    assert direct.modal_analysis([0, 1]).mode_shapes.shape == (2, 2)
 
 
 def test_single_simulation_contains_signal_and_physical_ground_truth() -> None:
@@ -65,18 +61,20 @@ def test_single_simulation_contains_signal_and_physical_ground_truth() -> None:
         )
         for index in range(3)
     ]
+    time = np.arange(100, dtype=np.float64) / 100.0
+    positions = np.arange(3, dtype=np.float64)
     result = system.simulate(
-        load=loads.WhiteNoise(dof=0, rms=10.0),
+        load=loads.WhiteNoise(position=0, rms=10.0),
         sensors=sensor_list,
-        duration=1.0,
-        sampling_rate=100.0,
+        time=time,
+        positions=positions,
         seed=5,
     )
     repeated = system.simulate(
-        load=loads.WhiteNoise(dof=0, rms=10.0),
+        load=loads.WhiteNoise(position=0, rms=10.0),
         sensors=sensor_list,
-        duration=1.0,
-        sampling_rate=100.0,
+        time=time,
+        positions=positions,
         seed=5,
     )
 
@@ -87,24 +85,12 @@ def test_single_simulation_contains_signal_and_physical_ground_truth() -> None:
     assert result.system_properties["type"] == "ShearBuilding"
     assert not np.array_equal(result.signal, result.clean_signal)
     np.testing.assert_array_equal(result.signal, repeated.signal)
+    np.testing.assert_array_equal(result.time, time)
+    np.testing.assert_array_equal(result.positions, positions)
 
 
-@pytest.mark.parametrize(
-    ("beam_type", "first_beta", "zero_modes"),
-    [
-        (systems.CantileverBeam, 1.875104, 0),
-        (systems.SimplySupportedBeam, np.pi, 0),
-        (systems.FixedFixedBeam, 4.730041, 0),
-        (systems.FixedPinnedBeam, 3.926602, 0),
-        (systems.FreeFreeBeam, 4.730041, 2),
-    ],
-)
-def test_beam_boundaries_reproduce_first_analytical_bending_frequency(
-    beam_type: type[systems.BeamSystem],
-    first_beta: float,
-    zero_modes: int,
-) -> None:
-    beam = beam_type(
+def test_element_beam_reproduces_simply_supported_bending_frequency() -> None:
+    beam = systems.Beam(
         length=5.0,
         young_modulus=210.0e9,
         density=7850.0,
@@ -114,33 +100,39 @@ def test_beam_boundaries_reproduce_first_analytical_bending_frequency(
         n_modes=4,
     )
     analytical = (
-        first_beta**2
+        np.pi**2
         / (2.0 * np.pi * beam.length**2)
         * np.sqrt(beam.young_modulus * beam.second_moment / (beam.density * beam.area))
     )
     frequencies = beam.natural_frequencies
 
-    np.testing.assert_allclose(frequencies[:zero_modes], 0.0, atol=1e-4)
-    assert frequencies[zero_modes] == pytest.approx(analytical, rel=2e-3)
+    assert frequencies[0] == pytest.approx(analytical, rel=2e-3)
     assert beam.modal_analysis([0.0, 2.5, 5.0]).mode_shapes.shape == (4, 3)
 
 
-def test_local_beam_damage_lowers_a_natural_frequency() -> None:
-    healthy = systems.CantileverBeam(
+def test_local_stiffness_reduction_lowers_a_natural_frequency() -> None:
+    healthy = systems.Beam(
         length=5.0,
         material="steel",
         section=("rectangular", 0.1, 0.02),
         n_elements=12,
         n_modes=4,
     )
-    damaged = healthy.with_parameters({"damage.position": 1.0, "damage.severity": 0.4})
+    damaged = systems.Beam(
+        length=5.0,
+        material="steel",
+        section=("rectangular", 0.1, 0.02),
+        n_elements=12,
+        n_modes=4,
+        stiffness_reductions={2: 0.4},
+    )
 
     assert damaged.natural_frequencies[0] < healthy.natural_frequencies[0]
-    assert damaged.to_config()["damage"] == {
-        "position": 1.0,
-        "severity": 0.4,
-        "model": "single_element_stiffness_reduction",
-    }
+    np.testing.assert_allclose(damaged.element_edges, np.linspace(0, 5, 13))
+    assert damaged.stiffness_reductions == {2: 0.4}
+    assert damaged.to_config()["stiffness_reductions"] == [
+        {"element": 2, "start": 5 / 6, "end": 5 / 4, "reduction": 0.4}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -171,18 +163,20 @@ def test_local_beam_damage_lowers_a_natural_frequency() -> None:
     ],
 )
 def test_every_public_load_can_excite_a_beam(load: loads.Load) -> None:
-    beam = systems.SimplySupportedBeam(
+    beam = systems.Beam(
         length=5.0,
         material="steel",
         section=("rectangular", 0.1, 0.02),
         n_elements=8,
         n_modes=3,
     )
+    time = np.arange(50, dtype=np.float64) / 50.0
+    positions = np.linspace(0.0, 5.0, 41)
     result = beam.simulate(
         load=load,
         sensors=[sensors.Accelerometer(position=2.5)],
-        duration=1.0,
-        sampling_rate=50.0,
+        time=time,
+        positions=positions,
         seed=4,
     )
 
@@ -196,10 +190,10 @@ def test_every_public_load_can_excite_a_beam(load: loads.Load) -> None:
     [
         lambda: systems.MDOFSystem(M=np.eye(2), C=np.eye(2)),
         lambda: systems.MDOFSystem().attach_mass(name="m1", mass=-1, stiffness=1),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=1, material="unobtainium", section=("circular", 0.1)
         ),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=1, material="steel", section=("triangle", 0.1, 0.1)
         ),
     ],
@@ -229,7 +223,7 @@ def test_mdof_matrix_and_chain_validation(operation: object) -> None:
         operation()  # type: ignore[operator]
 
 
-def test_mdof_runtime_validation_and_matrix_variation() -> None:
+def test_mdof_runtime_validation() -> None:
     empty = systems.MDOFSystem()
     with pytest.raises(RuntimeError, match="attach"):
         empty.matrices()
@@ -241,24 +235,12 @@ def test_mdof_runtime_validation_and_matrix_variation() -> None:
         assembled.attach_mass(name="m1", mass=1, stiffness=1)
     with pytest.raises(ValueError, match="finite"):
         assembled.attach_mass(name="m2", mass=np.nan, stiffness=1)
-    with pytest.raises(ValueError, match="vary assembled"):
-        assembled.with_parameters({"M": [[2.0]]})
 
     direct = systems.MDOFSystem(M=[[1]], C=[[0]], K=[[2]])
     with pytest.raises(RuntimeError, match="matrix-defined"):
         direct.attach_mass(name="m2", mass=1, stiffness=1)
-    varied = direct.with_parameters({"K": [[3.0]]})
-    np.testing.assert_allclose(varied.K, [[3.0]])
-    with pytest.raises(KeyError, match="unknown"):
-        direct.with_parameters({"mass": 2})
-    with pytest.raises(KeyError, match="unknown"):
-        direct.parameter_shape("mass")
     with pytest.raises(ValueError, match="all DOF"):
         direct.modal_analysis([1])
-    with pytest.raises(ValueError, match="one row"):
-        direct.project_load([0], np.ones((2, 3)))
-    with pytest.raises(ValueError, match="outside"):
-        direct.project_load([1], np.ones((1, 3)))
     with pytest.raises(ValueError, match="outside"):
         direct.observation_vector(1)
 
@@ -266,50 +248,62 @@ def test_mdof_runtime_validation_and_matrix_variation() -> None:
 @pytest.mark.parametrize(
     "operation",
     [
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=-1,
             young_modulus=1,
             density=1,
             area=1,
             second_moment=1,
         ),
-        lambda: systems.CantileverBeam(length=1, material="steel"),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(length=1, material="steel"),
+        lambda: systems.Beam(
             length=1,
             material="steel",
             section=("circular", 0.1),
             damping_ratio=-1,
         ),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=1,
             material="steel",
             section=("circular", 0.1),
             n_elements=True,
         ),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=1,
             material="steel",
             section=("circular", 0.1),
             n_elements=1,
         ),
-        lambda: systems.FixedFixedBeam(
+        lambda: systems.Beam(
             length=1,
             material="steel",
             section=("circular", 0.1),
             n_elements=2,
-            n_modes=3,
+            n_modes=5,
         ),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=1,
             material="steel",
             section=("circular", 0.1),
-            damage=systems.Damage(position=None, severity=0.1),
+            stiffness_reductions={20: 0.1},
         ),
-        lambda: systems.CantileverBeam(
+        lambda: systems.Beam(
             length=1,
             material="steel",
             section=("circular", 0.1),
-            damage=systems.Damage(position=2, severity=0.1),
+            stiffness_reductions={0: 1.0},
+        ),
+        lambda: systems.Beam(
+            length=1,
+            material="steel",
+            section=("circular", 0.1),
+            stiffness_reductions=[0.1],  # type: ignore[arg-type]
+        ),
+        lambda: systems.Beam(
+            length=1,
+            material="steel",
+            section=("circular", 0.1),
+            stiffness_reductions={True: 0.1},
         ),
     ],
 )
@@ -319,7 +313,7 @@ def test_beam_definition_validation(operation: object) -> None:
 
 
 def test_beam_runtime_validation_and_high_level_section() -> None:
-    beam = systems.CantileverBeam(
+    beam = systems.Beam(
         length=2,
         material="aluminium",
         section=("circular", 0.1),
@@ -327,17 +321,8 @@ def test_beam_runtime_validation_and_high_level_section() -> None:
         n_modes=3,
     )
     assert beam.area == pytest.approx(np.pi * 0.1**2 / 4)
-    assert beam.node_positions.shape == (5,)
     np.testing.assert_allclose(beam.M, np.eye(3))
     with pytest.raises(ValueError, match="lie on"):
         beam.observation_vector(3)
-    with pytest.raises(ValueError, match="one row"):
-        beam.project_load([1], np.ones((2, 3)))
-    with pytest.raises(ValueError, match="finite"):
-        beam.project_load([1], np.asarray([[1, np.nan]]))
     with pytest.raises(ValueError, match="non-empty"):
         beam.modal_analysis([])
-    with pytest.raises(KeyError, match="unknown"):
-        beam.parameter_shape("width")
-    with pytest.raises(KeyError, match="unknown"):
-        beam.with_parameters({"width": 1})

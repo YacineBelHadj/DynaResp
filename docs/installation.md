@@ -76,7 +76,7 @@ system = systems.ShearBuilding(
     masses=[1.0, 1.0],
     stiffnesses=[100.0, 80.0],
 )
-print(system.modal_analysis().frequencies_hz)
+print(system.modal_analysis([0, 1]).frequencies_hz)
 ```
 
 You should receive two finite natural frequencies.

@@ -3,83 +3,59 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dynaresp import TimeGrid, loads, sensors, systems
-from dynaresp.loads import common
-from dynaresp.loads.base import SumLoad, validate_time
+from dynaresp import loads, sensors, systems
+from dynaresp.axes import validate_positions, validate_time
+from dynaresp.loads.base import SumLoad
 from dynaresp.simulation import simulate
 
 
-def test_common_module_preserves_compatibility_exports() -> None:
-    assert common.WhiteNoise is loads.WhiteNoise
-    assert common.MovingLoad is loads.MovingLoad
-    assert common.FunctionLoad is loads.FunctionLoad
-
-
 def test_moving_and_wheel_loads_preserve_active_point_force() -> None:
-    beam = systems.SimplySupportedBeam(
-        length=5.0,
-        material="steel",
-        section=("rectangular", 0.1, 0.02),
-        n_elements=5,
-        n_modes=3,
-    )
     time = np.arange(0.0, 2.0, 0.1)
-    rng = np.random.default_rng(1)
-    moving = loads.MovingLoad(value=-100.0, speed=2.0).generate(beam, time, rng)
+    positions = np.linspace(0.0, 5.0, 6)
+    moving = loads.MovingLoad(value=-100.0, speed=2.0).generate(time, positions, seed=1)
     wheels = loads.TwoWheelLoad(
         front_load=-100.0,
         rear_load=-80.0,
         speed=2.0,
         wheel_spacing=1.0,
         start_position=1.0,
-    ).generate(beam, time, rng)
+    ).generate(time, positions, seed=1)
 
     np.testing.assert_allclose(moving.values.sum(axis=0), -100.0)
     assert np.min(wheels.values.sum(axis=0)) == pytest.approx(-180.0)
-    assert moving.coordinates.shape == (6,)
+    np.testing.assert_array_equal(moving.time, time)
+    np.testing.assert_array_equal(moving.positions, positions)
 
 
 def test_two_wheels_are_two_moving_spatial_spikes() -> None:
-    beam = systems.SimplySupportedBeam(
-        length=5.0,
-        material="steel",
-        section=("rectangular", 0.1, 0.02),
-        n_elements=20,
-        n_modes=3,
-    )
     time = np.arange(0.0, 1.0, 0.01)
+    positions = np.linspace(0.0, 5.0, 21)
     history = loads.TwoWheelLoad(
         front_load=-4000.0,
         rear_load=-3500.0,
         speed=2.5,
         wheel_spacing=1.25,
         start_position=1.25,
-    ).generate(beam, time, np.random.default_rng(1))
+    ).generate(time, positions, seed=1)
 
     snapshot = history.values[:, 50]
     nonzero = np.flatnonzero(snapshot)
-    np.testing.assert_array_equal(history.coordinates[nonzero], [1.25, 2.5])
+    np.testing.assert_array_equal(history.positions[nonzero], [1.25, 2.5])
     np.testing.assert_allclose(snapshot[nonzero], [-3500.0, -4000.0])
 
     front_peak = np.argmin(history.values, axis=0)
-    assert history.coordinates[front_peak[-1]] > history.coordinates[front_peak[0]]
+    assert history.positions[front_peak[-1]] > history.positions[front_peak[0]]
 
 
 def test_runner_contacts_appear_and_disappear_one_at_a_time() -> None:
-    beam = systems.SimplySupportedBeam(
-        length=10.0,
-        material="steel",
-        section=("rectangular", 0.1, 0.02),
-        n_elements=40,
-        n_modes=3,
-    )
     time = np.arange(0.0, 2.0, 0.005)
+    positions = np.linspace(0.0, 10.0, 41)
     history = loads.RunnerLoad(
         mass=75.0,
         speed=3.0,
         step_frequency=2.5,
         contact_duration=0.2,
-    ).generate(beam, time, np.random.default_rng(1))
+    ).generate(time, positions, seed=1)
 
     active = np.any(history.values != 0.0, axis=0)
     transitions = np.diff(active.astype(np.int8))
@@ -90,27 +66,19 @@ def test_runner_contacts_appear_and_disappear_one_at_a_time() -> None:
 
     for column in np.flatnonzero(active):
         supports = np.flatnonzero(history.values[:, column])
-        assert supports.size <= 2
-        if supports.size == 2:
-            assert np.diff(supports).item() == 1
+        assert supports.size == 1
 
 
 def test_runner_contacts_have_body_weight_impulse_per_second() -> None:
-    beam = systems.SimplySupportedBeam(
-        length=20.0,
-        material="steel",
-        section=("rectangular", 0.1, 0.02),
-        n_elements=20,
-        n_modes=3,
-    )
     time = np.arange(0.0, 4.0, 0.001)
+    positions = np.linspace(0.0, 20.0, 21)
     load = loads.RunnerLoad(
         mass=70.0,
         speed=3.0,
         step_frequency=2.0,
         contact_duration=0.2,
     )
-    history = load.generate(beam, time, np.random.default_rng(0))
+    history = load.generate(time, positions, seed=0)
 
     total_impulse = np.trapezoid(history.values.sum(axis=0), time)
     expected_contacts = 8
@@ -121,69 +89,68 @@ def test_runner_contacts_have_body_weight_impulse_per_second() -> None:
 
 
 def test_time_series_interpolates_and_sum_load_superposes() -> None:
-    system = systems.ShearBuilding([1.0], [100.0])
     time = np.arange(0.0, 1.0, 0.1)
+    positions = np.asarray([0.0])
     measured = loads.TimeSeries(
-        dof=0,
         values=[0.0, 1.0, 0.0],
         sample_times=[0.0, 0.5, 1.0],
         scale=2.0,
     )
-    combined = measured + loads.Harmonic(dof=0, amplitude=1.0, frequency=1.0)
-    history = combined.generate(system, time, np.random.default_rng(3))
-    force = system.project_load(history.coordinates, history.values)
+    combined = measured + loads.Harmonic(amplitude=1.0, frequency=1.0)
+    history = combined.generate(time, positions, seed=3)
 
-    assert history.values.shape == (2, 10)
-    np.testing.assert_allclose(force[0], history.values.sum(axis=0))
+    assert history.values.shape == (1, 10)
     assert combined.to_config()["type"] == "SumLoad"
 
 
 def test_function_load_receives_validated_dataclass_inputs() -> None:
-    system = systems.ShearBuilding([1.0, 1.0], [100.0, 80.0])
     time = np.arange(0.0, 1.0, 0.1)
+    positions = np.asarray([0.0, 1.0])
 
     def force(inputs: loads.ForceInput) -> np.ndarray:
         assert isinstance(inputs, loads.ForceInput)
-        return inputs.coordinates[:, None] + inputs.time[None, :]
+        return inputs.positions[:, None] + inputs.time[None, :]
 
     history = loads.FunctionLoad(force).generate(
-        system,
         time,
-        np.random.default_rng(3),
+        positions,
+        seed=3,
     )
 
     assert history.values.shape == (2, 10)
-    np.testing.assert_array_equal(history.coordinates, [0.0, 1.0])
+    np.testing.assert_array_equal(history.positions, positions)
     np.testing.assert_allclose(history.values[1], 1.0 + time)
 
 
 def test_function_load_validates_callback_results() -> None:
-    system = systems.ShearBuilding([1.0], [100.0])
     time = np.arange(0.0, 1.0, 0.1)
-    rng = np.random.default_rng(1)
+    positions = np.asarray([0.0])
 
     with pytest.raises(ValueError, match="must return shape"):
         loads.FunctionLoad(lambda inputs: np.zeros(inputs.time.size)).generate(
-            system, time, rng
+            time, positions
         )
     with pytest.raises(ValueError, match="finite"):
         loads.FunctionLoad(
             lambda inputs: np.full(
-                (inputs.coordinates.size, inputs.time.size),
+                (inputs.positions.size, inputs.time.size),
                 np.nan,
             )
-        ).generate(system, time, rng)
+        ).generate(time, positions)
     with pytest.raises(TypeError, match="callable"):
         loads.FunctionLoad(object())  # type: ignore[arg-type]
 
 
-def test_time_grid_owns_simulation_sampling() -> None:
-    grid = TimeGrid(duration=1.0, sampling_rate=10.0)
+def test_axes_are_validated_without_being_generated() -> None:
+    time = np.arange(10, dtype=np.float64) / 10.0
+    positions = np.linspace(0.0, 2.0, 5)
 
-    assert grid.sample_count == 10
-    np.testing.assert_array_equal(grid.values, np.arange(10) / 10.0)
+    np.testing.assert_array_equal(validate_time(time), time)
+    np.testing.assert_array_equal(validate_positions(positions), positions)
     with pytest.raises(ValueError, match="at least two"):
-        TimeGrid(duration=0.01, sampling_rate=10.0)
+        validate_time([0.0])
+    with pytest.raises(ValueError, match="strictly increasing"):
+        validate_positions([0.0, 0.0])
 
 
 @pytest.mark.parametrize(
@@ -217,11 +184,13 @@ def test_absolute_gaussian_noise_and_mixed_sensor_quantities() -> None:
             noise=sensors.GaussianNoise(standard_deviation=0.1),
         ),
     ]
+    time = np.arange(100, dtype=np.float64) / 100.0
+    positions = np.asarray([0.0])
     result = system.simulate(
-        load=loads.Impulse(dof=0, magnitude=1.0, time=0.1),
+        load=loads.Impulse(position=0, magnitude=1.0, time=0.1),
         sensors=sensor_list,
-        duration=1.0,
-        sampling_rate=100.0,
+        time=time,
+        positions=positions,
         seed=8,
     )
 
@@ -235,7 +204,7 @@ def test_absolute_gaussian_noise_and_mixed_sensor_quantities() -> None:
     [
         lambda: loads.WhiteNoise(rms=-1),
         lambda: loads.Harmonic(amplitude=1, frequency=-1),
-        lambda: loads.Impulse(dof=0, position=0.5, magnitude=1),
+        lambda: loads.Impulse(position=np.nan, magnitude=1),
         lambda: loads.Chirp(
             amplitude=1, start_frequency=1, end_frequency=2, method="quadratic"
         ),
@@ -259,17 +228,17 @@ def test_mdof_rejects_fractional_sensor_and_load_positions() -> None:
     with pytest.raises(ValueError, match="integer"):
         system.observation_vector(0.5)
     with pytest.raises(ValueError, match="integer"):
-        system.project_load([0.5], np.ones((1, 3)))
+        system.simulate(
+            load=loads.WhiteNoise(position=0.5, rms=1.0),
+            sensors=[],
+            time=[0.0, 0.1],
+            positions=[0.5],
+        )
 
 
 def test_load_protocol_configuration_and_time_validation() -> None:
     load = loads.WhiteNoise(rms=1)
-    assert load.parameter_shape("rms") == ()
-    assert load.with_parameters({"rms": 2}).rms == 2  # type: ignore[attr-defined]
-    with pytest.raises(KeyError, match="unknown load"):
-        load.parameter_shape("missing")
-    with pytest.raises(KeyError, match="unknown load parameters"):
-        load.with_parameters({"missing": 1})
+    assert load.to_config()["rms"] == 1
     with pytest.raises(ValueError, match="empty"):
         SumLoad(())
     assert load.__add__(object()) is NotImplemented
@@ -278,15 +247,19 @@ def test_load_protocol_configuration_and_time_validation() -> None:
         validate_time([0])
     with pytest.raises(ValueError, match="equally spaced"):
         validate_time([0, 1, 3])
+    with pytest.raises(ValueError, match="non-empty"):
+        validate_positions([])
 
 
 def test_empty_sensors_and_simulation_configuration_validation() -> None:
     system = systems.ShearBuilding([1.0], [100.0])
+    time = np.arange(10, dtype=np.float64) / 10.0
+    positions = np.asarray([0.0])
     result = system.simulate(
-        load=loads.Harmonic(dof=0, amplitude=1, frequency=1),
+        load=loads.Harmonic(position=0, amplitude=1, frequency=1),
         sensors=[],
-        duration=1,
-        sampling_rate=10,
+        time=time,
+        positions=positions,
     )
     assert result.signal.shape == (0, 10)
 
@@ -295,48 +268,53 @@ def test_empty_sensors_and_simulation_configuration_validation() -> None:
             system=object(),  # type: ignore[arg-type]
             load=loads.WhiteNoise(rms=1),
             sensors=[],
-            duration=1,
-            sampling_rate=10,
+            time=time,
+            positions=positions,
         )
     with pytest.raises(TypeError, match="load"):
         simulate(
             system=system,
             load=object(),  # type: ignore[arg-type]
             sensors=[],
-            duration=1,
-            sampling_rate=10,
+            time=time,
+            positions=positions,
         )
     with pytest.raises(TypeError, match="sensors"):
         simulate(
             system=system,
             load=loads.WhiteNoise(rms=1),
             sensors=[object()],  # type: ignore[list-item]
-            duration=1,
-            sampling_rate=10,
+            time=time,
+            positions=positions,
         )
-    for duration, rate in ((0, 10), (1, 0), (0.01, 10)):
-        with pytest.raises(ValueError):
-            system.simulate(
-                load=loads.WhiteNoise(rms=1),
-                sensors=[],
-                duration=duration,
-                sampling_rate=rate,
-            )
+    with pytest.raises(ValueError, match="at least two"):
+        system.simulate(
+            load=loads.WhiteNoise(rms=1),
+            sensors=[],
+            time=[0.0],
+            positions=positions,
+        )
+    with pytest.raises(ValueError, match="positions"):
+        system.simulate(
+            load=loads.WhiteNoise(rms=1),
+            sensors=[],
+            time=time,
+            positions=[],
+        )
 
 
 def test_more_load_validation_and_edge_cases() -> None:
-    system = systems.ShearBuilding([1.0], [100.0])
     time = np.arange(0.0, 1.0, 0.1)
-    rng = np.random.default_rng(1)
+    positions = np.asarray([0.0])
     with pytest.raises(ValueError, match="overlap"):
         loads.Chirp(
             amplitude=1,
             start_frequency=1,
             end_frequency=2,
             start_time=2,
-        ).generate(system, time, rng)
-    with pytest.raises(ValueError, match="match simulation time"):
-        loads.TimeSeries(values=[1, 2], dof=0).generate(system, time, rng)
+        ).generate(time, positions)
+    with pytest.raises(ValueError, match="match time"):
+        loads.TimeSeries(values=[1, 2]).generate(time, positions)
     with pytest.raises(ValueError, match="sample_times"):
         loads.TimeSeries(values=[1, 2], sample_times=[0, 0])
     stationary = loads.RunnerLoad(
@@ -347,7 +325,7 @@ def test_more_load_validation_and_edge_cases() -> None:
         start_position=2,
     )
     with pytest.raises(ValueError, match="start_position"):
-        stationary.generate(system, time, rng)
+        stationary.generate(time, positions)
 
 
 def test_sensor_validation_and_partial_dropout() -> None:

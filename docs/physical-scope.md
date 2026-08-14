@@ -14,7 +14,7 @@ M\ddot{u}(t) + C\dot{u}(t) + Ku(t) = f(t).
 \]
 
 Initial displacement and velocity are zero. Matrices are constant within one
-simulation sample, although a dataset recipe may generate different matrices
+simulation sample, although a dataset builder may generate different matrices
 between samples.
 
 ## Units
@@ -31,16 +31,18 @@ system. SI is recommended:
 
 ## Beam model
 
-Beam systems use uniform Euler-Bernoulli finite elements. This assumes small
-deflection, linear elastic behavior, and negligible shear deformation and
-rotary inertia. Finite-element modes are mass-normalized and reduced to the
-requested `n_modes`.
+The single beam model is uniform and simply supported. It is assembled from
+two-node bending elements with transverse displacement and rotation at each
+node. This assumes small deflection, linear elastic behavior, and negligible
+shear deformation and rotary inertia. Finite-element modes are mass-normalized
+and reduced to the requested `n_modes`.
 
 ## Damage model
 
-Beam damage is a stiffness reduction applied to one element. It is designed as
-a transparent synthetic parameter and does not model crack geometry,
-contact, breathing behavior, or nonlinear fracture mechanics.
+Beam damage is represented by fractional stiffness reductions applied to one
+or more selected elements. It is designed as a transparent synthetic
+parameter and does not model crack geometry, contact, breathing behavior, or
+nonlinear fracture mechanics.
 
 ## Moving loads
 
