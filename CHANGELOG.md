@@ -2,6 +2,59 @@
 
 All notable changes to DynaResp are documented in this file.
 
+## Unreleased
+
+## 0.4.1 - 2026-08-25
+
+### Changed
+
+- Reissued the 0.4 release through GitHub trusted publishing. There are no
+  runtime changes from 0.4.0.
+
+## 0.4.0 - 2026-08-25
+
+### Added
+
+- Explicit `SimulationSpec` and `run_simulation` APIs for simulations that do
+  not consult process-wide axis defaults.
+- Controlled dataset designs through ordinary case mappings and Cartesian
+  `parameter_grid()` cases.
+- Exact point-force trajectories in load histories and simulation results.
+
+### Changed
+
+- Point and moving loads are projected at their physical coordinates; the
+  spatial raster remains a diagnostic and storage representation.
+- Dataset validation now checks the complete schema, axes, and cross-array
+  shapes, and Zarr writes are transactional.
+- Parameter and target views share one stored array per case value.
+- Public system and load configuration is protected from accidental mutation
+  after validation.
+- `LoadHistory` stores distributed values and exact point-force components as
+  its canonical state; the diagnostic `values` raster is derived on demand.
+- Dataset builders now receive ordinary case mappings. This removes the public
+  `Trial` API; random and correlated cases are constructed explicitly with the
+  NumPy generator passed to `case_builder`.
+
+### Removed
+
+- Process-wide axis setters and the duplicate `simulate()` convenience APIs;
+  simulations now use the single explicit `SimulationSpec` → `run_simulation()`
+  path, and loads and datasets require caller-supplied axes.
+- Automatic parameter-ownership tracking and duplicated `target/` arrays.
+
+### Fixed
+
+- Moving-load response no longer depends on the extent or resolution of the
+  reporting position grid.
+- Runner histories retain one vectorized contact component instead of one
+  full-length component per footfall.
+- Simulation respects custom overrides of the public `Load.generate()` method.
+- Beam modal analysis retains valid low-frequency modes and modal-vector signs
+  are deterministic.
+- Empty sensor layouts produce valid Zarr chunk shapes, and the PyTorch dataset
+  adapter can be pickled for worker processes.
+
 ## 0.3.0 - 2026-08-14
 
 ### Added

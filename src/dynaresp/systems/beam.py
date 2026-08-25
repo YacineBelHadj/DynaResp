@@ -45,7 +45,42 @@ class _ReducedModel:
 
 
 class Beam(StructuralSystem):
-    """A uniform, simply supported finite-element beam."""
+    """Uniform simply supported Euler-Bernoulli beam in modal coordinates.
+
+    Args:
+        length: Beam span in the caller's length unit.
+        young_modulus: Elastic modulus. May override a material preset.
+        density: Mass density. May override a material preset.
+        area: Cross-sectional area. May override a section preset.
+        second_moment: Cross-sectional second moment of area. May override a
+            section preset.
+        material: Optional ``"steel"``, ``"aluminium"``/``"aluminum"``, or
+            ``"concrete"`` preset for modulus and density.
+        section: Optional ``("rectangular", width, height)`` or
+            ``("circular", diameter)`` preset for geometric properties.
+        damping_ratio: Modal viscous damping ratio applied to every retained
+            mode.
+        n_elements: Number of equal-length bending elements in the internal
+            finite-element mesh.
+        n_modes: Number of mass-normalized modes retained by the solver.
+        stiffness_reductions: Fractional bending-stiffness loss by zero-based
+            element index; values must satisfy ``0 <= reduction < 1``.
+
+    Notes:
+        The internal mesh is independent of the public ``positions`` axis used
+        for loads, sensors, and reported mode shapes. Configuration is locked
+        after construction so cached matrices cannot become stale.
+    """
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if self.__dict__.get("_configuration_locked", False):
+            raise AttributeError("Beam configuration is read-only")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if self.__dict__.get("_configuration_locked", False):
+            raise AttributeError("Beam configuration is read-only")
+        object.__delattr__(self, name)
 
     def __init__(
         self,
@@ -112,6 +147,7 @@ class Beam(StructuralSystem):
 
         if self.n_modes > self._free_indices().size:
             raise ValueError("n_modes exceeds the unconstrained beam DOFs")
+        self._configuration_locked = True
 
     def _validate_reductions(
         self,
@@ -140,6 +176,7 @@ class Beam(StructuralSystem):
 
     @property
     def ndof(self) -> int:
+        """Number of retained modal coordinates."""
         return self.n_modes
 
     @property
@@ -167,6 +204,12 @@ class Beam(StructuralSystem):
 
     @cached_property
     def _full_matrices(self) -> tuple[FloatArray, FloatArray, FloatArray]:
+        """Assemble constrained physical FE mass and stiffness matrices.
+
+        Every node has transverse displacement and rotation DOFs. The returned
+        matrices contain only free DOFs after enforcing zero displacement at
+        both simple supports; the third array maps them back to the full mesh.
+        """
         size = 2 * (self.n_elements + 1)
         mass = np.zeros((size, size), dtype=np.float64)
         stiffness = np.zeros_like(mass)
@@ -238,6 +281,7 @@ class Beam(StructuralSystem):
 
     @cached_property
     def _reduced(self) -> _ReducedModel:
+        """Solve and cache the lowest mass-normalized physical modes."""
         mass, stiffness, free = self._full_matrices
         eigenvalues, modes = linalg.eigh(
             stiffness,
@@ -248,7 +292,7 @@ class Beam(StructuralSystem):
         if np.any(eigenvalues < -tolerance):
             raise ValueError("beam discretization produced negative stiffness modes")
         eigenvalues = np.maximum(eigenvalues, 0.0)
-        eigenvalues[eigenvalues < tolerance] = 0.0
+        # Eigenvectors are arbitrary up to sign; fix it for stable datasets.
         for mode in range(modes.shape[1]):
             pivot = int(np.argmax(np.abs(modes[:, mode])))
             if modes[pivot, mode] < 0.0:
@@ -261,9 +305,15 @@ class Beam(StructuralSystem):
 
     @property
     def natural_frequencies(self) -> FloatArray:
+        """Retained natural frequencies in hertz, ordered from low to high."""
         return self._reduced.frequencies_hz.copy()
 
     def matrices(self) -> tuple[FloatArray, FloatArray, FloatArray]:
+        """Return diagonal modal ``(M, C, K)`` matrices.
+
+        Mass-normalized modes give an identity mass matrix; damping and
+        stiffness are diagonal in the retained modal basis.
+        """
         angular = 2.0 * np.pi * self._reduced.frequencies_hz
         mass = np.eye(self.n_modes, dtype=np.float64)
         damping = np.diag(2.0 * self.damping_ratio * angular)
@@ -271,6 +321,7 @@ class Beam(StructuralSystem):
         return mass, damping, stiffness
 
     def _full_interpolation_vector(self, position: float) -> FloatArray:
+        """Return cubic Hermite interpolation weights on the full FE mesh."""
         converted = float(position)
         if not np.isfinite(converted) or not 0.0 <= converted <= self.length:
             raise ValueError("position must lie on the beam")
@@ -291,11 +342,27 @@ class Beam(StructuralSystem):
         return vector
 
     def observation_vector(self, position: float) -> FloatArray:
+        """Map a coordinate on ``[0, length]`` to retained modal coordinates."""
         full = self._full_interpolation_vector(position)
         free = self._reduced.free_dofs.astype(np.int64)
         return np.asarray(full[free] @ self._reduced.modes, dtype=np.float64)
 
+    def force_vector(self, position: float) -> FloatArray:
+        """Map a point load, returning zero while a trajectory is off-span.
+
+        Fixed point loads use the stricter :meth:`observation_vector`; the
+        simulation engine uses this method only for moving components that may
+        legitimately enter and leave the beam.
+        """
+        converted = float(position)
+        if not np.isfinite(converted):
+            raise ValueError("position must be finite")
+        if converted < 0.0 or converted > self.length:
+            return np.zeros(self.ndof, dtype=np.float64)
+        return self.observation_vector(converted)
+
     def modal_analysis(self, positions: ArrayLike) -> ModalProperties:
+        """Evaluate retained physical displacement modes at beam coordinates."""
         locations = np.asarray(positions, dtype=np.float64)
         if locations.ndim != 1 or locations.size == 0:
             raise ValueError("positions must be a non-empty vector")
@@ -309,6 +376,7 @@ class Beam(StructuralSystem):
         )
 
     def to_config(self) -> dict[str, object]:
+        """Return the resolved physical and discretization configuration."""
         reductions = [
             {
                 "element": element,

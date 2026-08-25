@@ -46,9 +46,10 @@ nonlinear fracture mechanics.
 
 ## Moving loads
 
-`MovingLoad` and `TwoWheelLoad` prescribe forces independently of structural
-motion. They do not model suspension dynamics, road roughness, wheel lift-off,
-or coupled vehicle-structure interaction.
+`MovingLoad`, `TwoWheelLoad`, and `RunnerLoad` require a continuous position
+domain, currently provided by `Beam`. They prescribe forces independently of
+structural motion and do not model suspension dynamics, road roughness, wheel
+lift-off, or coupled vehicle-structure interaction.
 
 `RunnerLoad` represents successive half-sine foot contacts whose average
 vertical impulse matches body weight. It is not a biomechanical gait model.

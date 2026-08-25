@@ -4,6 +4,22 @@ import numpy as np
 import pytest
 
 from dynaresp import loads, sensors, systems
+from dynaresp.simulation import SimulationResult, SimulationSpec, run_simulation
+
+
+def _simulate(
+    *,
+    system: systems.StructuralSystem,
+    load: loads.Load,
+    sensors: list[sensors.Sensor],
+    time: np.ndarray,
+    positions: np.ndarray,
+    seed: int | None = None,
+) -> SimulationResult:
+    return run_simulation(
+        SimulationSpec(system, load, tuple(sensors), time, positions),
+        seed=seed,
+    )
 
 
 def test_mdof_system_assembles_attached_masses() -> None:
@@ -49,6 +65,43 @@ def test_direct_mdof_and_shear_building_share_public_contract() -> None:
     assert direct.modal_analysis([0, 1]).mode_shapes.shape == (2, 2)
 
 
+def test_mdof_modal_signs_are_canonical() -> None:
+    system = systems.MDOFSystem(
+        M=np.eye(2),
+        C=np.zeros((2, 2)),
+        K=np.asarray([[3.0, -1.0], [-1.0, 1.0]]),
+    )
+
+    mode_shapes = system.modal_analysis([0, 1]).mode_shapes
+    pivots = np.argmax(np.abs(mode_shapes), axis=1)
+
+    assert np.all(mode_shapes[np.arange(system.ndof), pivots] >= 0.0)
+
+
+def test_shear_building_configuration_is_defensively_read_only() -> None:
+    masses = np.asarray([2.0, 1.0])
+    stiffnesses = np.asarray([20.0, 10.0])
+    system = systems.ShearBuilding(masses, stiffnesses, damping_ratio=0.03)
+
+    masses[:] = 99.0
+    stiffnesses[:] = 99.0
+    returned_masses = system.masses
+    returned_stiffnesses = system.stiffnesses
+    returned_masses[:] = 88.0
+    returned_stiffnesses[:] = 88.0
+
+    np.testing.assert_array_equal(system.masses, [2.0, 1.0])
+    np.testing.assert_array_equal(system.stiffnesses, [20.0, 10.0])
+    assert system.damping_ratio == 0.03
+    for name, value in (
+        ("masses", np.ones(2)),
+        ("stiffnesses", np.ones(2)),
+        ("damping_ratio", 0.5),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(system, name, value)
+
+
 def test_single_simulation_contains_signal_and_physical_ground_truth() -> None:
     system = systems.ShearBuilding(
         masses=[1000.0, 900.0, 800.0],
@@ -63,14 +116,16 @@ def test_single_simulation_contains_signal_and_physical_ground_truth() -> None:
     ]
     time = np.arange(100, dtype=np.float64) / 100.0
     positions = np.arange(3, dtype=np.float64)
-    result = system.simulate(
+    result = _simulate(
+        system=system,
         load=loads.WhiteNoise(position=0, rms=10.0),
         sensors=sensor_list,
         time=time,
         positions=positions,
         seed=5,
     )
-    repeated = system.simulate(
+    repeated = _simulate(
+        system=system,
         load=loads.WhiteNoise(position=0, rms=10.0),
         sensors=sensor_list,
         time=time,
@@ -108,6 +163,51 @@ def test_element_beam_reproduces_simply_supported_bending_frequency() -> None:
 
     assert frequencies[0] == pytest.approx(analytical, rel=2e-3)
     assert beam.modal_analysis([0.0, 2.5, 5.0]).mode_shapes.shape == (4, 3)
+
+
+def test_beam_retains_small_positive_modes_when_requesting_high_modes() -> None:
+    beam = systems.Beam(
+        length=5.0,
+        young_modulus=210.0e9,
+        density=7850.0,
+        area=0.002,
+        second_moment=6.6666667e-8,
+        n_elements=60,
+        n_modes=100,
+    )
+
+    assert beam.natural_frequencies[0] > 0.0
+
+
+def test_beam_configuration_is_read_only_after_construction() -> None:
+    beam = systems.Beam(
+        length=5.0,
+        material="steel",
+        section=("rectangular", 0.1, 0.02),
+        n_elements=12,
+        n_modes=4,
+    )
+    expected_config = beam.to_config()
+    expected_frequencies = beam.natural_frequencies
+
+    for name in (
+        "length",
+        "young_modulus",
+        "density",
+        "area",
+        "second_moment",
+        "material",
+        "section",
+        "damping_ratio",
+        "n_elements",
+        "n_modes",
+        "stiffness_reductions",
+    ):
+        with pytest.raises(AttributeError, match="read-only"):
+            setattr(beam, name, 0)
+
+    assert beam.to_config() == expected_config
+    np.testing.assert_array_equal(beam.natural_frequencies, expected_frequencies)
 
 
 def test_local_stiffness_reduction_lowers_a_natural_frequency() -> None:
@@ -172,7 +272,8 @@ def test_every_public_load_can_excite_a_beam(load: loads.Load) -> None:
     )
     time = np.arange(50, dtype=np.float64) / 50.0
     positions = np.linspace(0.0, 5.0, 41)
-    result = beam.simulate(
+    result = _simulate(
+        system=beam,
         load=load,
         sensors=[sensors.Accelerometer(position=2.5)],
         time=time,

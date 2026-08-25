@@ -1,13 +1,10 @@
 # Loads
 
-Every load has the same system-independent interface:
+Every load has the same system-independent interface. Pass axes directly for
+an explicit, reusable call:
 
 ```python
-import dynaresp as dr
-
-dr.set_time_axis(time)
-dr.set_position_axis(positions)
-history = load.generate(seed=42)
+history = load.generate(time=time, positions=positions, seed=42)
 
 history.time  # caller-supplied time axis
 history.positions  # caller-supplied position axis
@@ -20,9 +17,12 @@ Fixed loads use one `position` argument for both MDOF systems and beams:
 load = loads.Harmonic(position=0, amplitude=10.0, frequency=2.0)
 ```
 
-The supplied location is placed at the nearest point on `positions`. Moving
-loads are treated the same way at every time sample. Consequently, a two-wheel
-load contains at most two nonzero spatial samples in each time column.
+`history.values` places each point force at the nearest point on `positions`
+for plotting and storage. The exact coordinates are retained in
+`history.point_forces`; simulation uses those coordinates instead of the
+nearest-grid approximation. Consequently, a two-wheel diagnostic field
+contains at most two nonzero spatial samples in each time column without
+making the physical response depend on grid resolution.
 
 ```python
 vehicle = loads.TwoWheelLoad(
@@ -32,13 +32,15 @@ vehicle = loads.TwoWheelLoad(
     wheel_spacing=1.25,
 )
 
-dr.set_time_axis(np.arange(600) / 200)
-dr.set_position_axis(np.linspace(0.0, 5.0, 101))
-history = vehicle.generate()
+time = np.arange(600) / 200
+positions = np.linspace(0.0, 5.0, 101)
+history = vehicle.generate(time, positions)
 ```
 
-Use `load.generate(time, positions)` when one load needs axes different from
-the configured defaults.
+Moving, two-wheel, and runner trajectories require a system with a continuous
+position domain, currently `Beam`. MDOF systems use discrete integer DOF
+indices; apply fixed-position loads to those indices instead of interpolating
+a moving trajectory between them.
 
 Available loads are `WhiteNoise`, `Harmonic`, `Impulse`, `Chirp`,
 `TimeSeries`, `MovingLoad`, `TwoWheelLoad`, `RunnerLoad`, and `FunctionLoad`.
@@ -55,3 +57,10 @@ def force(inputs: loads.ForceInput) -> np.ndarray:
 
 custom = loads.FunctionLoad(force)
 ```
+
+Function loads are distributed grid fields and are projected from the supplied
+`positions`. Custom exact forces can instead return a `LoadHistory` with
+`PointForceComponent` entries. Set `distributed_values` to the independently
+projectable grid field, or to a zero field when the history contains point
+forces only. `values` is derived as the complete nearest-grid diagnostic shown
+to users and stored in datasets.

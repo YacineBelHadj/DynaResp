@@ -1,26 +1,22 @@
 # Simulation API
 
-The caller configures both numerical axes:
+The explicit API puts all inputs for one run in a validated specification:
 
 ```python
-import dynaresp as dr
-from dynaresp.simulation import simulate
+from dynaresp import SimulationSpec, run_simulation
 
-dr.set_time_axis(time)
-dr.set_position_axis(positions)
-
-result = simulate(
+spec = SimulationSpec(
     system=system,
     load=load,
-    sensors=sensor_layout,
-    seed=42,
+    sensors=tuple(sensor_layout),
+    time=time,
+    positions=positions,
 )
+result = run_simulation(spec, seed=42)
 ```
 
-::: dynaresp.set_time_axis
+::: dynaresp.simulation.SimulationSpec
 
-::: dynaresp.set_position_axis
-
-::: dynaresp.simulation.simulate
+::: dynaresp.simulation.run_simulation
 
 ::: dynaresp.simulation.SimulationResult

@@ -44,8 +44,8 @@ import numpy as np
 
 import dynaresp as dr
 
-dr.set_time_axis(np.arange(1000) / 100)
-dr.set_position_axis(np.arange(3))
+time = np.arange(1000) / 100
+positions = np.arange(3)
 
 system = dr.systems.ShearBuilding(
     masses=[1000, 900, 800],
@@ -53,18 +53,21 @@ system = dr.systems.ShearBuilding(
     damping_ratio=0.02,
 )
 
-result = system.simulate(
+spec = dr.SimulationSpec(
+    system=system,
     load=dr.loads.WhiteNoise(position=0, rms=10),
-    sensors=[
+    sensors=(
         dr.sensors.Accelerometer(position=0),
         dr.sensors.Accelerometer(position=1),
         dr.sensors.Accelerometer(
             position=2,
             noise=dr.sensors.GaussianNoise(snr_db=30),
         ),
-    ],
-    seed=42,
+    ),
+    time=time,
+    positions=positions,
 )
+result = dr.run_simulation(spec, seed=42)
 
 print(result.signal.shape)  # (3, 1000)
 print(result.clean_signal.shape)  # (3, 1000)
@@ -83,8 +86,8 @@ import numpy as np
 
 import dynaresp as dr
 
-dr.set_time_axis(np.arange(600) / 200)
-dr.set_position_axis(np.linspace(0, 5, 101))
+time = np.arange(600) / 200
+positions = np.linspace(0, 5, 101)
 
 beam = dr.Beam(
     length=5,
@@ -94,21 +97,25 @@ beam = dr.Beam(
     n_modes=6,
 )
 
-result = beam.simulate(
+spec = dr.SimulationSpec(
+    system=beam,
     load=dr.loads.TwoWheelLoad(
         front_load=-4000,
         rear_load=-3500,
         speed=2.5,
         wheel_spacing=1.2,
     ),
-    sensors=[dr.sensors.Accelerometer(position=2.5)],
+    sensors=(dr.sensors.Accelerometer(position=2.5),),
+    time=time,
+    positions=positions,
 )
+result = dr.run_simulation(spec)
 ```
 
-Every load receives the same caller-supplied `time` and `positions` axes and
-returns a complete space-time field. `Beam` is the only beam model; it is
-uniform, simply supported, and assembled from bending elements. The solver performs its modal
-projection after the load field has been generated.
+Every load receives caller-supplied axes. Point and moving forces retain their
+exact physical coordinates during projection; `load_values` remains a
+nearest-grid diagnostic representation. `Beam` is uniform, simply supported,
+and assembled from bending elements.
 
 ## Generate a dataset
 
@@ -117,40 +124,92 @@ import numpy as np
 
 import dynaresp as dr
 
-dr.set_time_axis(np.arange(1000) / 100)
-dr.set_position_axis(np.arange(3))
+time = np.arange(1000) / 100
+positions = np.arange(3)
 
 
-def build_system(trial: dr.Trial) -> dr.ShearBuilding:
-    masses = [trial.suggest_float(f"mass_{floor}", 800, 1200) for floor in range(3)]
-    stiffnesses = [
-        trial.suggest_float(f"stiffness_{floor}", 5e5, 2e6, log=True)
-        for floor in range(3)
-    ]
+def build_case(rng):
+    return {
+        "masses": rng.uniform(800, 1200, size=3),
+        "stiffnesses": np.exp(rng.uniform(np.log(5e5), np.log(2e6), size=3)),
+        "damping_ratio": rng.uniform(0.005, 0.03),
+        "load_rms": np.exp(rng.uniform(np.log(5), np.log(20))),
+    }
+
+
+def build_system(case):
     return dr.ShearBuilding(
-        masses=masses,
-        stiffnesses=stiffnesses,
-        damping_ratio=trial.suggest_float("damping_ratio", 0.005, 0.03),
+        masses=np.asarray(case["masses"], dtype=float),
+        stiffnesses=np.asarray(case["stiffnesses"], dtype=float),
+        damping_ratio=float(case["damping_ratio"]),
     )
 
 
-def build_load(trial: dr.Trial) -> dr.loads.WhiteNoise:
+def build_load(case):
     return dr.loads.WhiteNoise(
         position=0,
-        rms=trial.suggest_float("load_rms", 5, 20, log=True),
+        rms=float(case["load_rms"]),
     )
 
 
 dataset = dr.generate_dataset(
     n_samples=10_000,
+    case_builder=build_case,
     system_builder=build_system,
     load_builder=build_load,
     sensors=[dr.sensors.Accelerometer(position=i) for i in range(3)],
+    time=time,
+    positions=positions,
     output="data/shear-building.zarr",
     seed=42,
     workers=4,
 )
 ```
+
+### Controlled variability
+
+Use exact cases when the study is an experimental design rather than a random
+distribution:
+
+```python
+cases = dr.parameter_grid(
+    mass_scale=[0.9, 1.0, 1.1],
+    stiffness_scale=[0.8, 1.0, 1.2],
+)
+
+
+def controlled_system(case):
+    mass_scale = float(case["mass_scale"])
+    stiffness_scale = float(case["stiffness_scale"])
+    return dr.ShearBuilding(
+        masses=np.array([1000, 900, 800]) * mass_scale,
+        stiffnesses=np.array([1e6, 8e5, 6e5]) * stiffness_scale,
+    )
+
+
+dataset = dr.generate_dataset(
+    cases=cases,
+    system_builder=controlled_system,
+    load_builder=lambda _case: dr.loads.Harmonic(
+        position=0,
+        amplitude=10,
+        frequency=2,
+    ),
+    sensors=[dr.sensors.Accelerometer(position=i) for i in range(3)],
+    time=time,
+    positions=positions,
+    seed=42,
+)
+```
+
+`cases` may also be an ordinary list of mappings for paired, conditional, or
+otherwise coupled values. `n_samples` is inferred from the cases. For random or
+correlated populations, pass `case_builder(rng)`, which returns one mapping per
+sample using DynaResp's deterministic NumPy generator. `cases` and
+`case_builder` are mutually exclusive; `case_builder` requires `n_samples`.
+The system and load builders receive the same mutable dictionary in that order,
+so either can append numeric derived values that flow to later stages and into
+`sample.target`.
 
 When `output` is provided, samples are written incrementally to Zarr and are
 not accumulated in RAM. Every sample seed is derived only from the dataset seed
@@ -222,12 +281,13 @@ Pages workflow builds both Markdown pages and the notebook online.
 ## Tutorial notebooks
 
 The [notebook tutorial series](examples/notebooks/README.md) exercises the
-public workflow in four focused steps:
+public workflow in five focused steps:
 
 1. [Structural systems and modes](examples/notebooks/01_systems_and_modes.ipynb)
 2. [Loads in space and time](examples/notebooks/02_loads.ipynb)
 3. [Simulation and sensors](examples/notebooks/03_simulation_and_sensors.ipynb)
 4. [Reproducible datasets and adapters](examples/notebooks/04_datasets.ipynb)
+5. [EOV and structural population](examples/notebooks/05_beam_population.ipynb)
 
 ```bash
 uv sync --group notebooks

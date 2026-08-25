@@ -4,23 +4,22 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from numpy.typing import ArrayLike
 
 from dynaresp.types import FloatArray
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from dynaresp.loads import Load
-    from dynaresp.sensors import Sensor
-    from dynaresp.simulation import SimulationResult
-
 
 @dataclass(frozen=True)
 class ModalProperties:
-    """Natural frequencies and physical mode shapes."""
+    """Natural frequencies and mode shapes evaluated at requested positions.
+
+    Attributes:
+        frequencies_hz: Vector with shape ``(mode,)``.
+        mode_shapes: Physical displacement shapes with shape
+            ``(mode, position)``.
+        positions: Coordinates corresponding to the last mode-shape axis.
+    """
 
     frequencies_hz: FloatArray
     mode_shapes: FloatArray
@@ -28,7 +27,13 @@ class ModalProperties:
 
 
 class StructuralSystem(ABC):
-    """Common interface implemented by discrete and continuous systems."""
+    """Strategy interface for a linear time-invariant structural model.
+
+    Implementations provide matrices for
+    ``M u'' + C u' + K u = f`` and map physical positions to the generalized
+    coordinates ``u``. All matrices use one caller-selected, consistent unit
+    system; DynaResp performs no unit conversion.
+    """
 
     @property
     @abstractmethod
@@ -37,15 +42,24 @@ class StructuralSystem(ABC):
 
     @abstractmethod
     def matrices(self) -> tuple[FloatArray, FloatArray, FloatArray]:
-        """Return mass, damping, and stiffness matrices."""
+        """Return independent ``(M, C, K)`` arrays of shape ``(ndof, ndof)``."""
 
     @abstractmethod
     def modal_analysis(self, positions: ArrayLike) -> ModalProperties:
-        """Return natural frequencies and physical mode shapes."""
+        """Return modes evaluated on the supplied physical or discrete axis."""
 
     @abstractmethod
     def observation_vector(self, position: float) -> FloatArray:
-        """Return the generalized displacement observation vector."""
+        """Return ``h(position)`` such that physical response is ``h @ u``."""
+
+    def force_vector(self, position: float) -> FloatArray:
+        """Return the generalized force vector for a point load.
+
+        By virtual work this equals :meth:`observation_vector` for a point on
+        the structure. Continuous systems override it when a moving force may
+        temporarily lie outside their bounded domain.
+        """
+        return self.observation_vector(position)
 
     @abstractmethod
     def to_config(self) -> dict[str, object]:
@@ -53,14 +67,17 @@ class StructuralSystem(ABC):
 
     @property
     def mass_matrix(self) -> FloatArray:
+        """Return an independent copy of the generalized mass matrix."""
         return self.matrices()[0].copy()
 
     @property
     def damping_matrix(self) -> FloatArray:
+        """Return an independent copy of the generalized damping matrix."""
         return self.matrices()[1].copy()
 
     @property
     def stiffness_matrix(self) -> FloatArray:
+        """Return an independent copy of the generalized stiffness matrix."""
         return self.matrices()[2].copy()
 
     @property
@@ -77,24 +94,3 @@ class StructuralSystem(ABC):
     def K(self) -> FloatArray:
         """Stiffness-matrix shorthand."""
         return self.stiffness_matrix
-
-    def simulate(
-        self,
-        *,
-        load: Load,
-        sensors: Sequence[Sensor],
-        time: ArrayLike | None = None,
-        positions: ArrayLike | None = None,
-        seed: int | None = None,
-    ) -> SimulationResult:
-        """Simulate one fully described structural realization."""
-        from dynaresp.simulation import simulate
-
-        return simulate(
-            system=self,
-            load=load,
-            sensors=sensors,
-            time=time,
-            positions=positions,
-            seed=seed,
-        )

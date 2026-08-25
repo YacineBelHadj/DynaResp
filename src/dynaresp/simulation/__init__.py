@@ -1,5 +1,5 @@
-"""Single-simulation results and linear time-domain solvers."""
+"""Single-simulation specifications, results, and linear solvers."""
 
-from .engine import SimulationResult, simulate
+from .engine import SimulationResult, SimulationSpec, run_simulation
 
-__all__ = ["SimulationResult", "simulate"]
+__all__ = ["SimulationResult", "SimulationSpec", "run_simulation"]

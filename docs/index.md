@@ -39,8 +39,8 @@ import numpy as np
 
 import dynaresp as dr
 
-dr.set_time_axis(np.arange(1000) / 100.0)
-dr.set_position_axis(np.arange(3))
+time = np.arange(1000) / 100.0
+positions = np.arange(3)
 
 system = dr.systems.ShearBuilding(
     masses=[1000.0, 900.0, 800.0],
@@ -48,17 +48,20 @@ system = dr.systems.ShearBuilding(
     damping_ratio=0.02,
 )
 
-result = system.simulate(
+spec = dr.SimulationSpec(
+    system=system,
     load=dr.loads.WhiteNoise(position=0, rms=10.0),
-    sensors=[
+    sensors=(
         dr.sensors.Accelerometer(position=0),
         dr.sensors.Accelerometer(
             position=2,
             noise=dr.sensors.GaussianNoise(snr_db=30.0),
         ),
-    ],
-    seed=42,
+    ),
+    time=time,
+    positions=positions,
 )
+result = dr.run_simulation(spec, seed=42)
 ```
 
 <div class="result-shape">
@@ -114,6 +117,8 @@ supplied axes; the solver projects it into generalized coordinates.
   effects have separate responsibilities.
 - **Randomness stays reproducible.** Dataset samples derive their random state
   from the dataset seed and sample index, independent of worker count.
+- **Variability stays controllable.** Exact cases and parameter grids support
+  designed experiments without imposing a probability distribution.
 - **Storage stays scalable.** Zarr output is written incrementally instead of
   accumulating the complete dataset in memory.
 

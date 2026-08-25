@@ -1,9 +1,9 @@
 # Loads API
 
 Loads describe excitation independently of the structural model. Every load
-produces a `LoadHistory` containing physical positions and a
-`(n_positions, n_time)` force array; the solver owns projection onto the
-system coordinates.
+produces a `LoadHistory` containing a `(n_positions, n_time)` diagnostic field
+and, when applicable, exact point-force components. The solver owns projection
+onto the system coordinates.
 
 ```python
 from dynaresp import loads
@@ -19,6 +19,8 @@ function, and moving loads.
 ::: dynaresp.loads.Load
 
 ::: dynaresp.loads.LoadHistory
+
+::: dynaresp.loads.PointForceComponent
 
 ## Fixed-position loads
 

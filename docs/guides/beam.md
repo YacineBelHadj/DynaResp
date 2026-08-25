@@ -33,18 +33,20 @@ simulation result:
 ```python
 time = np.arange(600) / 200
 positions = np.linspace(0.0, beam.length, 101)
-dr.set_time_axis(time)
-dr.set_position_axis(positions)
 
-result = beam.simulate(
+spec = dr.SimulationSpec(
+    system=beam,
     load=dr.loads.TwoWheelLoad(
         front_load=-4000,
         rear_load=-3500,
         speed=2.5,
         wheel_spacing=1.25,
     ),
-    sensors=[dr.sensors.Accelerometer(position=2.5)],
+    sensors=(dr.sensors.Accelerometer(position=2.5),),
+    time=time,
+    positions=positions,
 )
+result = dr.run_simulation(spec)
 ```
 
 Optional local stiffness reduction is configured directly:

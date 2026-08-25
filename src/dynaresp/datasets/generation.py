@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
-from itertools import chain
+from itertools import chain, product
 from numbers import Integral
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from dynaresp.axes import resolve_position_axis, resolve_time_axis
+from dynaresp.axes import validate_positions, validate_time
 from dynaresp.loads import Load
 from dynaresp.sensors import Sensor
-from dynaresp.simulation import simulate
+from dynaresp.simulation import SimulationResult, SimulationSpec, run_simulation
 from dynaresp.systems import StructuralSystem
 from dynaresp.types import FloatArray
 
@@ -38,166 +39,179 @@ def _safe_name(name: str) -> str:
     return normalized.strip("_")
 
 
-def _callable_name(function: Callable[[Trial], object]) -> str:
+_CaseValue = int | float | FloatArray
+_Case = dict[str, _CaseValue]
+_SampleContext = dict[str, object]
+
+
+def _callable_name(function: Callable[..., object]) -> str:
     module = getattr(function, "__module__", type(function).__module__)
     name = getattr(function, "__qualname__", type(function).__qualname__)
     return f"{module}.{name}"
 
 
-class Trial:
-    """Seeded parameter suggestions shared by both realization builders."""
-
-    def __init__(self, rng: np.random.Generator) -> None:
-        if not isinstance(rng, np.random.Generator):
-            raise TypeError("rng must be a NumPy random Generator")
-        self._rng = rng
-        self._params: dict[str, float | FloatArray] = {}
-
-    @property
-    def rng(self) -> np.random.Generator:
-        """The sample generator for custom or correlated random values."""
-        return self._rng
-
-    @property
-    def params(self) -> dict[str, float | FloatArray]:
-        """A copy of the values recorded for this realization."""
-        return {
-            name: value.copy() if isinstance(value, np.ndarray) else value
-            for name, value in self._params.items()
-        }
-
-    def record(self, name: str, value: ArrayLike) -> float | FloatArray:
-        """Record a custom numeric value as dataset ground truth."""
+def _fixed_parameters(
+    values: Mapping[str, ArrayLike],
+) -> _Case:
+    fixed: _Case = {}
+    for name, value in values.items():
         if not isinstance(name, str) or not name:
             raise ValueError("parameter names must be non-empty strings")
-        if name in self._params:
-            raise ValueError(f"parameter {name!r} was already suggested or recorded")
-        values = np.asarray(value, dtype=np.float64)
-        if values.size == 0 or not np.all(np.isfinite(values)):
-            raise ValueError("recorded parameters must be non-empty and finite")
-        recorded: float | FloatArray
-        recorded = float(values) if values.ndim == 0 else values.copy()
-        self._params[name] = recorded
-        return recorded.copy() if isinstance(recorded, np.ndarray) else recorded
-
-    def suggest_float(
-        self,
-        name: str,
-        low: float,
-        high: float,
-        *,
-        log: bool = False,
-    ) -> float:
-        """Suggest a float uniformly in linear or logarithmic space."""
-        lower = float(low)
-        upper = float(high)
-        if not np.isfinite(lower) or not np.isfinite(upper) or upper <= lower:
-            raise ValueError("suggest_float requires finite bounds with low < high")
-        if log:
-            if lower <= 0.0:
-                raise ValueError("log suggestions require low > 0")
-            value = float(np.exp(self._rng.uniform(np.log(lower), np.log(upper))))
+        raw = np.asarray(value)
+        if raw.dtype.kind not in "iuf" or raw.size == 0:
+            raise TypeError("fixed parameters must be non-empty numeric values")
+        numeric = np.asarray(value, dtype=np.float64)
+        if not np.all(np.isfinite(numeric)):
+            raise ValueError("fixed parameters must contain finite values")
+        if raw.ndim == 0:
+            fixed[name] = raw.item()
         else:
-            value = float(self._rng.uniform(lower, upper))
-        return float(self.record(name, value))
-
-    def suggest_int(self, name: str, low: int, high: int) -> int:
-        """Suggest an integer on the inclusive interval ``[low, high]``."""
-        if (
-            isinstance(low, bool)
-            or isinstance(high, bool)
-            or not isinstance(low, Integral)
-            or not isinstance(high, Integral)
-            or high < low
-        ):
-            raise ValueError("suggest_int requires integer bounds with low <= high")
-        value = int(self._rng.integers(int(low), int(high) + 1))
-        self.record(name, value)
-        return value
-
-    def suggest_categorical(self, name: str, choices: Sequence[float]) -> float:
-        """Suggest one finite numeric value from ``choices``."""
-        values = np.asarray(choices, dtype=np.float64)
-        if values.ndim != 1 or values.size == 0 or not np.all(np.isfinite(values)):
-            raise ValueError("choices must be a non-empty finite numeric sequence")
-        value = float(values[int(self._rng.integers(0, values.size))])
-        return float(self.record(name, value))
+            fixed[name] = numeric.copy()
+    return fixed
 
 
-@dataclass(frozen=True)
-class _GeneratedSample:
-    arrays: dict[str, np.ndarray]
-    parameter_names: tuple[str, ...]
-    system_type: str
+def parameter_grid(**dimensions: Sequence[ArrayLike]) -> list[dict[str, ArrayLike]]:
+    """Build exact cases from the Cartesian product of named dimensions.
+
+    This function performs no random sampling. Keyword order is retained in
+    every case and the rightmost dimension varies fastest. Pass the result to
+    :func:`generate_dataset` to run one realization per combination.
+
+    Example:
+        ``parameter_grid(temperature=[0, 20], force=[100, 200])`` returns four
+        cases in the order ``(0, 100)``, ``(0, 200)``, ``(20, 100)``, and
+        ``(20, 200)``.
+    """
+    if not dimensions:
+        raise ValueError("parameter_grid requires at least one dimension")
+    names = tuple(dimensions)
+    values = tuple(tuple(dimension) for dimension in dimensions.values())
+    if any(not dimension for dimension in values):
+        raise ValueError("parameter_grid dimensions must not be empty")
+    cases = [
+        dict(zip(names, combination, strict=True)) for combination in product(*values)
+    ]
+    for case in cases:
+        _fixed_parameters(case)
+    return cases
 
 
+def _cases(
+    cases: Iterable[Mapping[str, ArrayLike]] | None,
+) -> tuple[_Case, ...] | None:
+    """Normalize exact cases while preserving order and a stable value schema."""
+    if cases is None:
+        return None
+    if isinstance(cases, Mapping):
+        raise TypeError("cases must be an iterable of parameter mappings")
+    raw_items = tuple(cases)
+    if any(not isinstance(case, Mapping) for case in raw_items):
+        raise TypeError("each parameter case must be a mapping")
+    items = tuple(_fixed_parameters(case) for case in raw_items)
+    if not items:
+        raise ValueError("cases must contain at least one parameter case")
+    names = set(items[0])
+    shapes = {name: np.asarray(value).shape for name, value in items[0].items()}
+    for case in items[1:]:
+        if set(case) != names:
+            raise ValueError("parameter cases must contain the same names")
+        if any(np.asarray(case[name]).shape != shapes[name] for name in names):
+            raise ValueError("parameter cases must contain consistent value shapes")
+    return items
+
+
+@dataclass(frozen=True, slots=True)
 class _GenerationPlan:
-    def __init__(
-        self,
-        system_builder: Callable[[Trial], StructuralSystem],
-        load_builder: Callable[[Trial], Load],
-        sensors: Sequence[Sensor],
-        time: FloatArray,
-        positions: FloatArray,
-    ) -> None:
-        self.system_builder = system_builder
-        self.load_builder = load_builder
-        self.sensors = tuple(sensors)
-        self.time = time
-        self.positions = positions
+    """Immutable inputs and deterministic scheduling for a dataset run."""
+
+    system_builder: Callable[[_Case], StructuralSystem]
+    load_builder: Callable[[_Case], Load]
+    case_builder: Callable[[np.random.Generator], Mapping[str, ArrayLike]] | None
+    sensors: tuple[Sensor, ...]
+    time: FloatArray
+    positions: FloatArray
+    cases: tuple[_Case, ...] | None
 
     @staticmethod
     def sample_seed(base_seed: int, index: int) -> int:
+        """Derive a sample seed from root seed and index, independent of workers."""
         state = np.random.SeedSequence([base_seed, index]).generate_state(
             1,
             dtype=np.uint64,
         )
         return int(state[0])
 
-    def create_sample(self, base_seed: int, index: int) -> _GeneratedSample:
+    def create_sample(self, base_seed: int, index: int) -> _SampleContext:
+        """Build one sample by augmenting a plain context dictionary."""
         sample_seed = self.sample_seed(base_seed, index)
         rng = np.random.default_rng(sample_seed)
-        trial = Trial(rng)
+        context: _SampleContext = {"seed": sample_seed}
         try:
-            system = self.system_builder(trial)
+            raw_case: Mapping[str, ArrayLike]
+            if self.cases is not None:
+                raw_case = self.cases[index]
+            elif self.case_builder is not None:
+                raw_case = self.case_builder(rng)
+                if not isinstance(raw_case, Mapping):
+                    raise TypeError("case_builder must return a parameter mapping")
+            else:
+                raw_case = {}
+            parameters = _fixed_parameters(raw_case)
+            context["parameters"] = parameters
+
+            system = self.system_builder(parameters)
             if not isinstance(system, StructuralSystem):
                 raise TypeError("system_builder must return a StructuralSystem")
-            load = self.load_builder(trial)
+            context["system"] = system
+
+            load = self.load_builder(parameters)
             if not isinstance(load, Load):
                 raise TypeError("load_builder must return a Load")
-            result = simulate(
-                system=system,
-                load=load,
-                sensors=self.sensors,
-                time=self.time,
-                positions=self.positions,
-                _rng=rng,
+            context["load"] = load
+
+            # Builders receive an ordinary dictionary. Revalidate it at the
+            # user-code boundary in case one deliberately augmented the case.
+            parameters = _fixed_parameters(parameters)
+            context["parameters"] = parameters
+
+            result = run_simulation(
+                SimulationSpec(
+                    system=system,
+                    load=load,
+                    sensors=self.sensors,
+                    time=self.time,
+                    positions=self.positions,
+                ),
+                rng=rng,
             )
+            context["result"] = result
+
+            arrays: dict[str, np.ndarray] = {
+                "signal": result.signal,
+                "clean_signal": result.clean_signal,
+                "response/displacement": result.displacement,
+                "response/velocity": result.velocity,
+                "response/acceleration": result.acceleration,
+                "system/mass_matrix": result.mass_matrix,
+                "system/damping_matrix": result.damping_matrix,
+                "system/stiffness_matrix": result.stiffness_matrix,
+                "modal/frequencies_hz": result.frequencies,
+                "modal/mode_shapes": result.mode_shapes,
+                "load/force": result.force,
+                "load/values": result.load_values,
+                "metadata/seed": np.asarray(sample_seed, dtype=np.uint64),
+                **{
+                    f"parameters/{_safe_name(name)}": np.asarray(
+                        value,
+                        dtype=np.float64,
+                    )
+                    for name, value in parameters.items()
+                },
+            }
+            context["arrays"] = arrays
         except Exception as error:
             raise RuntimeError(f"failed to generate dataset sample {index}") from error
-
-        arrays: dict[str, np.ndarray] = {
-            "signal": result.signal,
-            "clean_signal": result.clean_signal,
-            "response/displacement": result.displacement,
-            "response/velocity": result.velocity,
-            "response/acceleration": result.acceleration,
-            "system/mass_matrix": result.mass_matrix,
-            "system/damping_matrix": result.damping_matrix,
-            "system/stiffness_matrix": result.stiffness_matrix,
-            "modal/frequencies_hz": result.frequencies,
-            "modal/mode_shapes": result.mode_shapes,
-            "load/force": result.force,
-            "load/values": result.load_values,
-            "metadata/seed": np.asarray(sample_seed, dtype=np.uint64),
-        }
-        parameters = trial.params
-        for name, value in parameters.items():
-            array = np.asarray(value, dtype=np.float64)
-            safe_name = _safe_name(name)
-            arrays[f"parameters/{safe_name}"] = array
-            arrays[f"target/{safe_name}"] = array.copy()
-        return _GeneratedSample(arrays, tuple(parameters), type(system).__name__)
+        return context
 
     def parallel_samples(
         self,
@@ -206,9 +220,10 @@ class _GenerationPlan:
         base_seed: int,
         n_samples: int,
         workers: int,
-    ) -> Iterator[_GeneratedSample]:
+    ) -> Iterator[_SampleContext]:
+        """Run a bounded number of futures while yielding sample-index order."""
         buffer_size = min(n_samples, workers * 2)
-        pending: deque[Future[_GeneratedSample]] = deque()
+        pending: deque[Future[_SampleContext]] = deque()
         next_submit = 0
         while next_submit < buffer_size:
             pending.append(executor.submit(self.create_sample, base_seed, next_submit))
@@ -224,12 +239,18 @@ class _GenerationPlan:
 
 def _metadata(
     plan: _GenerationPlan,
-    first: _GeneratedSample,
+    first: _SampleContext,
     *,
     n_samples: int,
     seed: int,
+    controlled: bool,
 ) -> dict[str, object]:
-    safe_names = [_safe_name(name) for name in first.parameter_names]
+    """Describe generation inputs and logical parameter/target array mappings."""
+    parameters = cast(_Case, first["parameters"])
+    system = cast(StructuralSystem, first["system"])
+    result = cast(SimulationResult, first["result"])
+    parameter_names = tuple(parameters)
+    safe_names = [_safe_name(name) for name in parameter_names]
     if any(not name for name in safe_names):
         raise ValueError("parameter names must contain a letter or number")
     if len(set(safe_names)) != len(safe_names):
@@ -239,121 +260,213 @@ def _metadata(
     generation = {
         "system_builder": system_builder,
         "load_builder": load_builder,
+        **(
+            {"case_builder": _callable_name(plan.case_builder)}
+            if plan.case_builder is not None
+            else {}
+        ),
         "sensors": [sensor.to_config() for sensor in plan.sensors],
         "time": plan.time.tolist(),
         "positions": plan.positions.tolist(),
+    }
+    parameter_keys = {
+        name: f"parameters/{safe_name}"
+        for name, safe_name in zip(parameter_names, safe_names, strict=True)
     }
     return {
         "schema_version": StructuralDataset.schema_version,
         "dynaresp_version": _package_version(),
         "n_samples": n_samples,
         "seed": seed,
-        "system_type": first.system_type,
-        "system": {"builder": system_builder},
-        "load": {"builder": load_builder},
+        "system_type": type(system).__name__,
+        "system": {
+            "builder": system_builder,
+            "definition": result.system_properties,
+        },
+        "load": {
+            "builder": load_builder,
+            "definition": result.load_properties,
+        },
         "sensors": generation["sensors"],
         "generation": generation,
-        "parameter_keys": {
-            name: f"parameters/{safe_name}"
-            for name, safe_name in zip(first.parameter_names, safe_names, strict=True)
+        "variability": {
+            "mode": (
+                "cases"
+                if controlled
+                else "random"
+                if plan.case_builder is not None
+                else "constant"
+            ),
+            **({"case_count": n_samples} if controlled else {}),
         },
-        "target_keys": {safe_name: f"target/{safe_name}" for safe_name in safe_names},
+        "parameter_keys": parameter_keys,
+        "target_keys": parameter_keys.copy(),
     }
 
 
 def _records(
-    first: _GeneratedSample,
-    remaining: Iterator[_GeneratedSample],
+    first: _SampleContext,
+    remaining: Iterator[_SampleContext],
 ) -> Iterator[dict[str, np.ndarray]]:
+    """Require stable parameter fields across all realizations."""
+    first_parameters = cast(_Case, first["parameters"])
     for sample in chain((first,), remaining):
-        if sample.parameter_names != first.parameter_names:
+        parameters = cast(_Case, sample["parameters"])
+        if set(parameters) != set(first_parameters):
             raise ValueError(
-                "builders must record the same parameters for every sample"
+                "cases must contain the same parameter names for every sample"
             )
-        yield sample.arrays
+        yield cast(dict[str, np.ndarray], sample["arrays"])
+
+
+def _dataset_from_samples(
+    plan: _GenerationPlan,
+    samples: Iterator[_SampleContext],
+    *,
+    n_samples: int,
+    seed: int,
+    controlled: bool,
+    output: str | Path | None,
+) -> StructuralDataset:
+    """Consume the shared sample pipeline into one dataset sink."""
+    first = next(samples)
+    return StructuralDataset.from_records(
+        _records(first, samples),
+        n_samples=n_samples,
+        time=plan.time,
+        positions=plan.positions,
+        metadata=_metadata(
+            plan,
+            first,
+            n_samples=n_samples,
+            seed=seed,
+            controlled=controlled,
+        ),
+        output=output,
+    )
 
 
 def generate_dataset(
     *,
-    n_samples: int,
-    system_builder: Callable[[Trial], StructuralSystem],
-    load_builder: Callable[[Trial], Load],
+    n_samples: int | None = None,
+    system_builder: Callable[[dict[str, int | float | FloatArray]], StructuralSystem],
+    load_builder: Callable[[dict[str, int | float | FloatArray]], Load],
     sensors: Sequence[Sensor],
-    time: ArrayLike | None = None,
-    positions: ArrayLike | None = None,
+    cases: Iterable[Mapping[str, ArrayLike]] | None = None,
+    case_builder: Callable[[np.random.Generator], Mapping[str, ArrayLike]]
+    | None = None,
+    time: ArrayLike,
+    positions: ArrayLike,
     output: str | Path | None = None,
     seed: int | None = None,
     workers: int = 1,
 ) -> StructuralDataset:
-    """Generate a dataset from user-controlled system and load builders.
+    """Generate structural realizations from user-controlled builder strategies.
+
+    The system and load builders receive the same plain, mutable parameter
+    dictionary, in that order. Either builder may augment it with numeric
+    derived values; later builders see those additions, and the final dictionary
+    is stored once as ground truth and exposed through both the parameter and
+    target views.
+
+    Supply ``cases`` for exact, fully controlled realizations. For streamed
+    random or correlated variability, supply ``case_builder`` and ``n_samples``;
+    it receives the per-sample NumPy generator and returns an ordinary numeric
+    mapping. The two inputs are mutually exclusive. With neither, ``n_samples``
+    repeats constant builders with an empty mapping.
+
+    Sample seeds are derived only from ``seed`` and sample index. Consequently,
+    case generation, stochastic loads, and sensor effects produce the same
+    ordered dataset regardless of ``workers``. If ``output`` is provided,
+    records stream to a temporary sibling Zarr store that is validated and
+    renamed into place only after successful completion.
 
     Args:
-        n_samples: Number of independent structural realizations.
-        system_builder: Function receiving a seeded trial and returning a system.
-        load_builder: Function receiving the same trial and returning a load.
+        n_samples: Number of realizations. Required without ``cases`` and inferred
+            from them when omitted.
+        system_builder: Function receiving the sample case and returning a system.
+        load_builder: Function receiving the same case and returning a load.
         sensors: Fixed sensor layout applied to every realization.
-        time: Optional override for the process-wide time axis.
-        positions: Optional override for the process-wide position axis.
-        output: Optional new Zarr path for incremental storage.
-        seed: Root seed. A random root seed is created when omitted.
-        workers: Number of builder/simulation threads.
+        cases: Ordered exact parameter mappings, one per realization. All mappings
+            must contain the same names and value shapes.
+        case_builder: Optional function that creates one numeric case from the
+            sample generator. It cannot be combined with ``cases``.
+        time: Explicit simulation time axis.
+        positions: Explicit spatial axis.
+        output: New Zarr path for transactional, incremental storage. Existing
+            destinations are not overwritten.
+        seed: Root seed for the case builder, load generation, and sensor effects.
+            A random root seed is created when omitted.
+        workers: Number of builder and simulation threads. This changes throughput,
+            not sample values or ordering.
 
     Returns:
         An in-memory or lazily Zarr-backed structural dataset.
 
     Raises:
         RuntimeError: If a builder or simulation fails for a sample.
-        ValueError: If sample shapes or recorded parameter names are inconsistent.
+        ValueError: If cases, sample shapes, or parameter names are inconsistent.
+        FileExistsError: If ``output`` already exists.
     """
     if not callable(system_builder):
         raise TypeError("system_builder must be callable")
     if not callable(load_builder):
         raise TypeError("load_builder must be callable")
+    if case_builder is not None and not callable(case_builder):
+        raise TypeError("case_builder must be callable")
+    if cases is not None and case_builder is not None:
+        raise ValueError("cases and case_builder are mutually exclusive")
     sensor_items = tuple(sensors)
     if any(not isinstance(sensor, Sensor) for sensor in sensor_items):
         raise TypeError("sensors must contain Sensor objects")
-    if (
-        isinstance(n_samples, bool)
-        or not isinstance(n_samples, Integral)
-        or n_samples <= 0
-    ):
-        raise ValueError("n_samples must be a positive integer")
+    fixed_cases = _cases(cases)
+    if n_samples is None:
+        if fixed_cases is None:
+            raise ValueError("n_samples is required when cases is omitted")
+        sample_count = len(fixed_cases)
+    else:
+        if (
+            isinstance(n_samples, bool)
+            or not isinstance(n_samples, Integral)
+            or n_samples <= 0
+        ):
+            raise ValueError("n_samples must be a positive integer")
+        sample_count = int(n_samples)
+        if fixed_cases is not None and sample_count != len(fixed_cases):
+            raise ValueError("n_samples must match the number of cases")
     if isinstance(workers, bool) or not isinstance(workers, Integral) or workers < 1:
         raise ValueError("workers must be a positive integer")
-    sample_count = int(n_samples)
     worker_count = int(workers)
+    if seed is not None and (
+        isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0
+    ):
+        raise ValueError("seed must be a non-negative integer")
     base_seed = (
         int(np.random.SeedSequence().generate_state(1, dtype=np.uint64)[0])
         if seed is None
         else int(seed)
     )
-    if base_seed < 0:
-        raise ValueError("seed must be non-negative")
 
     plan = _GenerationPlan(
         system_builder,
         load_builder,
+        case_builder,
         sensor_items,
-        resolve_time_axis(time),
-        resolve_position_axis(positions),
+        validate_time(time),
+        validate_positions(positions),
+        fixed_cases,
     )
 
     if worker_count == 1:
         samples = (
             plan.create_sample(base_seed, index) for index in range(sample_count)
         )
-        first = next(samples)
-        return StructuralDataset.from_records(
-            _records(first, samples),
+        return _dataset_from_samples(
+            plan,
+            samples,
             n_samples=sample_count,
-            time=plan.time,
-            positions=plan.positions,
-            metadata=_metadata(
-                plan,
-                first,
-                n_samples=sample_count,
-                seed=base_seed,
-            ),
+            seed=base_seed,
+            controlled=fixed_cases is not None,
             output=output,
         )
 
@@ -364,17 +477,11 @@ def generate_dataset(
             n_samples=sample_count,
             workers=worker_count,
         )
-        first = next(samples)
-        return StructuralDataset.from_records(
-            _records(first, samples),
+        return _dataset_from_samples(
+            plan,
+            samples,
             n_samples=sample_count,
-            time=plan.time,
-            positions=plan.positions,
-            metadata=_metadata(
-                plan,
-                first,
-                n_samples=sample_count,
-                seed=base_seed,
-            ),
+            seed=base_seed,
+            controlled=fixed_cases is not None,
             output=output,
         )

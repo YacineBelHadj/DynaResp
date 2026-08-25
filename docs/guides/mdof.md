@@ -103,7 +103,7 @@ Validation is performed at construction:
 - labels must contain one non-empty value per DOF.
 
 For a dataset, the system builder may assemble or import new `M`, `C`, and `K`
-arrays for every trial.
+arrays for every case.
 
 ## Coordinates, loads, and sensors
 
@@ -118,7 +118,9 @@ layout = [sensors.Accelerometer(position=index) for index in range(system.ndof)]
 ```
 
 Fractional or out-of-range coordinates are rejected. Repeated load coordinates
-are summed during projection.
+are summed during projection. Moving-load trajectories are intended for
+continuous-coordinate systems such as `Beam`; MDOF excitation should target
+fixed integer DOFs.
 
 ## Matrix access
 

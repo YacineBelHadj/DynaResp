@@ -1,14 +1,13 @@
 """Synthetic structural-dynamics datasets with complete physical ground truth."""
 
 from . import datasets, loads, sensors, systems
-from .axes import set_position_axis, set_time_axis
 from .datasets import (
     StructuralDataset,
     StructuralSample,
-    Trial,
     generate_dataset,
+    parameter_grid,
 )
-from .simulation import SimulationResult
+from .simulation import SimulationResult, SimulationSpec, run_simulation
 from .systems import (
     Beam,
     MDOFSystem,
@@ -20,14 +19,14 @@ __all__ = [
     "MDOFSystem",
     "ShearBuilding",
     "SimulationResult",
+    "SimulationSpec",
     "StructuralDataset",
     "StructuralSample",
-    "Trial",
     "datasets",
     "generate_dataset",
     "loads",
+    "parameter_grid",
+    "run_simulation",
     "sensors",
-    "set_position_axis",
-    "set_time_axis",
     "systems",
 ]

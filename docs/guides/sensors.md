@@ -84,14 +84,14 @@ signal therefore receives zero SNR-based noise.
 import numpy as np
 import dynaresp as dr
 
-dr.set_time_axis(np.arange(500) / 100.0)
-dr.set_position_axis(np.arange(system.ndof))
-
-result = system.simulate(
+spec = dr.SimulationSpec(
+    system=system,
     load=load,
-    sensors=[accelerometer],
-    seed=42,
+    sensors=(accelerometer,),
+    time=np.arange(500) / 100.0,
+    positions=np.arange(system.ndof),
 )
+result = dr.run_simulation(spec, seed=42)
 
 clean = result.clean_signal[0]
 measured = result.signal[0]

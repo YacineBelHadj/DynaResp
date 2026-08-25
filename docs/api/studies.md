@@ -1,17 +1,23 @@
 # Datasets API
 
-Dataset generation is controlled by two user-defined builders. Both receive a
-seeded `Trial`; one returns the structural system and the other returns the
-load. Sensors and axes are supplied separately.
+Dataset generation is controlled by two user-defined builders. Both receive an
+ordinary case mapping; one returns the structural system and the other returns
+the load. Sensors and axes are supplied separately.
+
+Pass `cases` for an exact design. For a random or correlated study, provide
+`n_samples` with `case_builder(rng)`. These two case sources are mutually
+exclusive.
 
 ```python
 import dynaresp as dr
 
 dataset = dr.generate_dataset(
-    n_samples=100,
+    cases=cases,
     system_builder=build_system,
     load_builder=build_load,
     sensors=sensor_layout,
+    time=time,
+    positions=positions,
     seed=42,
 )
 ```
@@ -23,7 +29,7 @@ the [schema reference](../guides/schema.md) for stored dimensions and metadata.
 
 ::: dynaresp.generate_dataset
 
-::: dynaresp.Trial
+::: dynaresp.parameter_grid
 
 ## Dataset access
 

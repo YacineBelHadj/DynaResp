@@ -39,6 +39,7 @@ def _modal_damping(
     stiffness: FloatArray,
     damping_ratio: float,
 ) -> FloatArray:
+    """Assemble physical damping with one ratio for every undamped mode."""
     ratio = float(damping_ratio)
     if not np.isfinite(ratio) or ratio < 0.0:
         raise ValueError("damping_ratio must be finite and non-negative")
@@ -51,7 +52,20 @@ def _modal_damping(
 
 
 class MDOFSystem(StructuralSystem):
-    """An MDOF system built from matrices or incrementally attached masses."""
+    """Discrete system built from matrices or an attached mass-spring topology.
+
+    Args:
+        M: Mass matrix with shape ``(ndof, ndof)``.
+        C: Damping matrix matching ``M``.
+        K: Stiffness matrix matching ``M``.
+        labels: Optional non-empty label for every DOF.
+
+    Notes:
+        Supply all three matrices together, or omit them and call
+        :meth:`attach_mass` to assemble a topology. Positions for loads and
+        sensors are zero-based integer DOF indices; no spatial interpolation
+        is implied between them.
+    """
 
     def __init__(
         self,
@@ -111,6 +125,7 @@ class MDOFSystem(StructuralSystem):
 
     @property
     def ndof(self) -> int:
+        """Number of discrete generalized coordinates currently assembled."""
         return int(self._M.shape[0])
 
     def attach_mass(
@@ -122,7 +137,18 @@ class MDOFSystem(StructuralSystem):
         stiffness: float,
         damping: float = 0.0,
     ) -> Self:
-        """Attach a mass to ground or to a previously attached mass."""
+        """Attach one mass to ground or a previously attached mass.
+
+        Args:
+            name: Unique DOF label.
+            mass: Positive lumped mass.
+            to: ``"ground"`` or the label of an existing mass.
+            stiffness: Positive connection stiffness.
+            damping: Non-negative connection damping.
+
+        Returns:
+            This system, enabling chained calls during configuration.
+        """
         if self.ndof and not self._attachments:
             raise RuntimeError("cannot attach masses to a matrix-defined system")
         if not name or name == "ground" or name in self.labels:
@@ -169,17 +195,24 @@ class MDOFSystem(StructuralSystem):
         self._set_matrices(mass, damping, stiffness, names)
 
     def matrices(self) -> tuple[FloatArray, FloatArray, FloatArray]:
+        """Return independent mass, damping, and stiffness matrix copies."""
         if self.ndof == 0:
             raise RuntimeError("attach at least one mass before using the system")
         return self._M.copy(), self._C.copy(), self._K.copy()
 
     def modal_analysis(self, positions: ArrayLike) -> ModalProperties:
+        """Solve all modes, requiring positions ``[0, ..., ndof - 1]``."""
         requested = np.asarray(positions, dtype=np.float64)
         expected = np.arange(self.ndof, dtype=np.float64)
         if requested.shape != expected.shape or not np.array_equal(requested, expected):
             raise ValueError("MDOF positions must be all DOF indices")
         eigenvalues, vectors = linalg.eigh(self._K, self._M)
         frequencies = np.sqrt(np.maximum(eigenvalues, 0.0)) / (2.0 * np.pi)
+        # Eigenvectors are arbitrary up to sign; fix it for stable datasets.
+        for mode in range(vectors.shape[1]):
+            pivot = int(np.argmax(np.abs(vectors[:, mode])))
+            if vectors[pivot, mode] < 0.0:
+                vectors[:, mode] *= -1.0
         return ModalProperties(
             frequencies_hz=np.asarray(frequencies, dtype=np.float64),
             mode_shapes=np.asarray(vectors.T, dtype=np.float64),
@@ -187,17 +220,19 @@ class MDOFSystem(StructuralSystem):
         )
 
     def observation_vector(self, position: float) -> FloatArray:
+        """Return a one-hot selector for an integer DOF index."""
         converted = float(position)
         if not converted.is_integer():
-            raise ValueError("MDOF sensor positions must be integer DOF indices")
+            raise ValueError("MDOF positions must be integer DOF indices")
         index = int(converted)
         if index < 0 or index >= self.ndof:
-            raise ValueError("sensor DOF index is outside the system")
+            raise ValueError("MDOF index is outside the system")
         vector = np.zeros(self.ndof, dtype=np.float64)
         vector[index] = 1.0
         return vector
 
     def to_config(self) -> dict[str, object]:
+        """Return matrices, labels, and any attachment topology as plain data."""
         return {
             "type": type(self).__name__,
             "M": self._M.tolist(),
@@ -209,7 +244,16 @@ class MDOFSystem(StructuralSystem):
 
 
 class ShearBuilding(MDOFSystem):
-    """A shear-building chain assembled from story properties."""
+    """Shear-building chain assembled from story masses and stiffnesses.
+
+    Args:
+        masses: Positive story masses ordered from the grounded story upward.
+        stiffnesses: Positive story stiffnesses in the same order. The first
+            connects story one to ground; each later value connects adjacent
+            stories.
+        damping_ratio: Non-negative modal damping ratio used for every mode.
+        labels: Optional label for each story DOF.
+    """
 
     def __init__(
         self,
@@ -219,28 +263,44 @@ class ShearBuilding(MDOFSystem):
         *,
         labels: Sequence[str] | None = None,
     ) -> None:
-        self.masses = _vector(masses, "masses")
-        self.stiffnesses = _vector(stiffnesses, "stiffnesses")
-        if self.stiffnesses.shape != self.masses.shape:
+        self._masses = _vector(masses, "masses")
+        self._stiffnesses = _vector(stiffnesses, "stiffnesses")
+        if self._stiffnesses.shape != self._masses.shape:
             raise ValueError("masses and stiffnesses must have the same length")
-        self.damping_ratio = float(damping_ratio)
-        count = self.masses.size
-        mass = np.diag(self.masses)
+        self._damping_ratio = float(damping_ratio)
+        count = self._masses.size
+        mass = np.diag(self._masses)
         stiffness = np.zeros((count, count), dtype=np.float64)
         for story in range(count):
-            stiffness[story, story] += self.stiffnesses[story]
+            stiffness[story, story] += self._stiffnesses[story]
             if story > 0:
-                stiffness[story - 1, story - 1] += self.stiffnesses[story]
-                stiffness[story, story - 1] -= self.stiffnesses[story]
-                stiffness[story - 1, story] -= self.stiffnesses[story]
-        damping = _modal_damping(mass, stiffness, self.damping_ratio)
+                stiffness[story - 1, story - 1] += self._stiffnesses[story]
+                stiffness[story, story - 1] -= self._stiffnesses[story]
+                stiffness[story - 1, story] -= self._stiffnesses[story]
+        damping = _modal_damping(mass, stiffness, self._damping_ratio)
         super().__init__(M=mass, C=damping, K=stiffness, labels=labels)
 
+    @property
+    def masses(self) -> FloatArray:
+        """Return a protected copy of the story masses."""
+        return self._masses.copy()
+
+    @property
+    def stiffnesses(self) -> FloatArray:
+        """Return a protected copy of the story stiffnesses."""
+        return self._stiffnesses.copy()
+
+    @property
+    def damping_ratio(self) -> float:
+        """Uniform modal damping ratio used during assembly."""
+        return self._damping_ratio
+
     def to_config(self) -> dict[str, object]:
+        """Return the story-level definition as JSON-compatible data."""
         return {
             "type": type(self).__name__,
-            "masses": self.masses.tolist(),
-            "stiffnesses": self.stiffnesses.tolist(),
-            "damping_ratio": self.damping_ratio,
+            "masses": self._masses.tolist(),
+            "stiffnesses": self._stiffnesses.tolist(),
+            "damping_ratio": self._damping_ratio,
             "labels": list(self.labels),
         }
