@@ -10,17 +10,17 @@ from importlib.metadata import PackageNotFoundError, version
 from itertools import chain, product
 from numbers import Integral
 from pathlib import Path
-from typing import cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 
 from dynaresp.axes import validate_positions, validate_time
 from dynaresp.loads import Load
 from dynaresp.sensors import Sensor
 from dynaresp.simulation import SimulationResult, SimulationSpec, run_simulation
 from dynaresp.systems import StructuralSystem
-from dynaresp.types import FloatArray
+from dynaresp.types import CaseValue, FloatArray
 
 from .core import StructuralDataset
 
@@ -39,9 +39,140 @@ def _safe_name(name: str) -> str:
     return normalized.strip("_")
 
 
-_CaseValue = int | float | FloatArray
-_Case = dict[str, _CaseValue]
+_Case = dict[str, CaseValue]
 _SampleContext = dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class Record:
+    """One typed dataset field, organized through related selector families.
+
+    Use the predefined class attributes; unrecognized paths are rejected by
+    :func:`generate_dataset`.
+    """
+
+    path: str
+    signal: ClassVar[Record]
+    clean_signal: ClassVar[Record]
+    response: ClassVar[_ResponseFields]
+    system_parameter: ClassVar[_SystemParameterFields]
+    modal_parameter: ClassVar[_ModalParameterFields]
+    load: ClassVar[_LoadFields]
+    metadata: ClassVar[_MetadataFields]
+    case_parameter: ClassVar[Record]
+    time: ClassVar[Record]
+    positions: ClassVar[Record]
+
+
+@dataclass(frozen=True, slots=True)
+class _ResponseFields:
+    displacement: Record = Record("response/displacement")
+    velocity: Record = Record("response/velocity")
+    acceleration: Record = Record("response/acceleration")
+
+
+@dataclass(frozen=True, slots=True)
+class _SystemParameterFields:
+    mass_matrix: Record = Record("system/mass_matrix")
+    damping_matrix: Record = Record("system/damping_matrix")
+    stiffness_matrix: Record = Record("system/stiffness_matrix")
+
+
+@dataclass(frozen=True, slots=True)
+class _ModalParameterFields:
+    frequencies_hz: Record = Record("modal/frequencies_hz")
+    mode_shapes: Record = Record("modal/mode_shapes")
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadFields:
+    force: Record = Record("load/force")
+    values: Record = Record("load/values")
+
+
+@dataclass(frozen=True, slots=True)
+class _MetadataFields:
+    seed: Record = Record("metadata/seed")
+    generation: Record = Record("metadata")
+
+
+Record.signal = Record("signal")
+Record.clean_signal = Record("clean_signal")
+Record.response = _ResponseFields()
+Record.system_parameter = _SystemParameterFields()
+Record.modal_parameter = _ModalParameterFields()
+Record.load = _LoadFields()
+Record.metadata = _MetadataFields()
+Record.case_parameter = Record("parameters")
+Record.time = Record("time")
+Record.positions = Record("positions")
+
+
+_RECORD_FIELDS = frozenset(
+    {
+        Record.signal,
+        Record.clean_signal,
+        Record.response.displacement,
+        Record.response.velocity,
+        Record.response.acceleration,
+        Record.system_parameter.mass_matrix,
+        Record.system_parameter.damping_matrix,
+        Record.system_parameter.stiffness_matrix,
+        Record.modal_parameter.frequencies_hz,
+        Record.modal_parameter.mode_shapes,
+        Record.load.force,
+        Record.load.values,
+        Record.metadata.seed,
+        Record.metadata.generation,
+        Record.case_parameter,
+        Record.time,
+        Record.positions,
+    }
+)
+
+
+def _record_paths(record: Sequence[Record]) -> tuple[str, ...]:
+    if isinstance(record, (Record, str, bytes)):
+        raise TypeError("record must be a sequence of Record fields")
+    fields = tuple(record)
+    if not fields:
+        raise ValueError("record must select at least one Record field")
+    for field in fields:
+        if not isinstance(field, Record) or field not in _RECORD_FIELDS:
+            raise TypeError("record must contain only leaf fields from Record")
+    paths = tuple(field.path for field in fields)
+    if len(set(paths)) != len(paths):
+        raise ValueError("record fields must not be duplicated")
+    return paths
+
+
+def _floating_dtype(value: DTypeLike) -> np.dtype[Any]:
+    try:
+        dtype = np.dtype(value)
+    except (TypeError, ValueError) as error:
+        raise TypeError("storage_dtype must be a NumPy floating dtype") from error
+    if dtype.kind != "f":
+        raise TypeError("storage_dtype must be a NumPy floating dtype")
+    return np.dtype(dtype.name)
+
+
+def _storage_array(value: ArrayLike, dtype: np.dtype[Any]) -> np.ndarray:
+    """Cast floating storage values while preserving integer identifiers."""
+    array = np.asarray(value)
+    return np.asarray(array, dtype=dtype) if array.dtype.kind == "f" else array
+
+
+def _parameter_storage_array(
+    value: ArrayLike,
+    dtype: np.dtype[Any],
+) -> np.ndarray:
+    """Use one safe integer representation across streamed case records."""
+    array = np.asarray(value)
+    if array.dtype.kind in "iu":
+        if array.dtype.kind == "u" and np.any(array > np.iinfo(np.int64).max):
+            raise ValueError("integer case parameters must fit in int64 storage")
+        return np.asarray(array, dtype=np.int64)
+    return _storage_array(array, dtype)
 
 
 def _callable_name(function: Callable[..., object]) -> str:
@@ -65,6 +196,8 @@ def _fixed_parameters(
             raise ValueError("fixed parameters must contain finite values")
         if raw.ndim == 0:
             fixed[name] = raw.item()
+        elif raw.dtype.kind in "iu":
+            fixed[name] = cast(CaseValue, raw.copy())
         else:
             fixed[name] = numeric.copy()
     return fixed
@@ -131,6 +264,8 @@ class _GenerationPlan:
     time: FloatArray
     positions: FloatArray
     cases: tuple[_Case, ...] | None
+    record: tuple[str, ...]
+    storage_dtype: np.dtype[Any]
 
     @staticmethod
     def sample_seed(base_seed: int, index: int) -> int:
@@ -201,14 +336,20 @@ class _GenerationPlan:
                 "load/values": result.load_values,
                 "metadata/seed": np.asarray(sample_seed, dtype=np.uint64),
                 **{
-                    f"parameters/{_safe_name(name)}": np.asarray(
-                        value,
-                        dtype=np.float64,
-                    )
+                    f"parameters/{_safe_name(name)}": np.asarray(value)
                     for name, value in parameters.items()
                 },
             }
-            context["arrays"] = arrays
+            context["arrays"] = {
+                name: (
+                    _parameter_storage_array(value, self.storage_dtype)
+                    if name.startswith("parameters/")
+                    else _storage_array(value, self.storage_dtype)
+                )
+                for name, value in arrays.items()
+                if name in self.record
+                or ("parameters" in self.record and name.startswith("parameters/"))
+            }
         except Exception as error:
             raise RuntimeError(f"failed to generate dataset sample {index}") from error
         return context
@@ -266,17 +407,28 @@ def _metadata(
             else {}
         ),
         "sensors": [sensor.to_config() for sensor in plan.sensors],
-        "time": plan.time.tolist(),
-        "positions": plan.positions.tolist(),
     }
-    parameter_keys = {
-        name: f"parameters/{safe_name}"
-        for name, safe_name in zip(parameter_names, safe_names, strict=True)
-    }
-    return {
+    parameter_keys = (
+        {
+            name: f"parameters/{safe_name}"
+            for name, safe_name in zip(parameter_names, safe_names, strict=True)
+        }
+        if "parameters" in plan.record
+        else {}
+    )
+    structural_metadata: dict[str, object] = {
         "schema_version": StructuralDataset.schema_version,
-        "dynaresp_version": _package_version(),
         "n_samples": n_samples,
+        "record": list(plan.record),
+        "storage_dtype": plan.storage_dtype.name,
+        "parameter_keys": parameter_keys,
+        "target_keys": parameter_keys.copy(),
+    }
+    if "metadata" not in plan.record:
+        return structural_metadata
+    return {
+        **structural_metadata,
+        "dynaresp_version": _package_version(),
         "seed": seed,
         "system_type": type(system).__name__,
         "system": {
@@ -299,8 +451,6 @@ def _metadata(
             ),
             **({"case_count": n_samples} if controlled else {}),
         },
-        "parameter_keys": parameter_keys,
-        "target_keys": parameter_keys.copy(),
     }
 
 
@@ -333,8 +483,16 @@ def _dataset_from_samples(
     return StructuralDataset.from_records(
         _records(first, samples),
         n_samples=n_samples,
-        time=plan.time,
-        positions=plan.positions,
+        time=(
+            _storage_array(plan.time, plan.storage_dtype)
+            if "time" in plan.record
+            else None
+        ),
+        positions=(
+            _storage_array(plan.positions, plan.storage_dtype)
+            if "positions" in plan.record
+            else None
+        ),
         metadata=_metadata(
             plan,
             first,
@@ -349,14 +507,16 @@ def _dataset_from_samples(
 def generate_dataset(
     *,
     n_samples: int | None = None,
-    system_builder: Callable[[dict[str, int | float | FloatArray]], StructuralSystem],
-    load_builder: Callable[[dict[str, int | float | FloatArray]], Load],
+    system_builder: Callable[[dict[str, CaseValue]], StructuralSystem],
+    load_builder: Callable[[dict[str, CaseValue]], Load],
     sensors: Sequence[Sensor],
     cases: Iterable[Mapping[str, ArrayLike]] | None = None,
     case_builder: Callable[[np.random.Generator], Mapping[str, ArrayLike]]
     | None = None,
     time: ArrayLike,
     positions: ArrayLike,
+    record: Sequence[Record],
+    storage_dtype: DTypeLike = np.float64,
     output: str | Path | None = None,
     seed: int | None = None,
     workers: int = 1,
@@ -393,6 +553,9 @@ def generate_dataset(
             sample generator. It cannot be combined with ``cases``.
         time: Explicit simulation time axis.
         positions: Explicit spatial axis.
+        record: Leaf fields from :class:`Record` to retain after each simulation.
+        storage_dtype: Floating dtype used for selected arrays. Integer case
+            values use int64 storage, while sample seeds remain uint64.
         output: New Zarr path for transactional, incremental storage. Existing
             destinations are not overwritten.
         seed: Root seed for the case builder, load generation, and sensor effects.
@@ -416,6 +579,8 @@ def generate_dataset(
         raise TypeError("case_builder must be callable")
     if cases is not None and case_builder is not None:
         raise ValueError("cases and case_builder are mutually exclusive")
+    selected_paths = _record_paths(record)
+    selected_dtype = _floating_dtype(storage_dtype)
     sensor_items = tuple(sensors)
     if any(not isinstance(sensor, Sensor) for sensor in sensor_items):
         raise TypeError("sensors must contain Sensor objects")
@@ -455,6 +620,8 @@ def generate_dataset(
         validate_time(time),
         validate_positions(positions),
         fixed_cases,
+        selected_paths,
+        selected_dtype,
     )
 
     if worker_count == 1:

@@ -36,6 +36,8 @@ scheduling does not affect values.
 import numpy as np
 import dynaresp as dr
 
+signal_only = [dr.Record.signal]
+
 serial = dr.generate_dataset(
     cases=cases,
     system_builder=build_system,
@@ -43,6 +45,7 @@ serial = dr.generate_dataset(
     sensors=sensor_layout,
     time=time,
     positions=positions,
+    record=signal_only,
     seed=42,
     workers=1,
 )
@@ -53,6 +56,7 @@ parallel = dr.generate_dataset(
     sensors=sensor_layout,
     time=time,
     positions=positions,
+    record=signal_only,
     seed=42,
     workers=8,
 )
@@ -79,16 +83,22 @@ stochastic excitation or measurement noise for the same physical design.
 
 ## What is recorded
 
-Every dataset stores:
+Schema-v4 datasets always store the structural bookkeeping needed to validate
+the selection: schema version, sample count, selected record paths, storage
+dtype, parameter/target path mappings, and stored array keys.
 
-- the root dataset seed;
-- one effective seed per sample;
-- case-builder identity when used, plus system-builder and load-builder identities;
-- axes and sensor definitions;
-- every numeric value supplied by each case mapping;
-- explicit case-based variability provenance;
-- concrete system and load definitions for the first realization;
-- DynaResp package version and schema version.
+Reproduction details are explicit selections:
+
+- `Record.metadata.generation` stores the root dataset seed, DynaResp version,
+  builder identities, sensor definitions, variability provenance, and concrete
+  system and load definitions for the first realization;
+- `Record.metadata.seed` stores one effective `uint64` seed per sample;
+- `Record.case_parameter` stores every numeric value in the final case mapping;
+- `Record.time` and `Record.positions` store the numerical axes.
+
+Selecting `storage_dtype=np.float32` does not change the simulation or random
+streams. Casting and field filtering happen only after each float64 simulation
+has completed.
 
 The builder source code remains part of the experiment and should be kept in
 version control with the dataset metadata.
@@ -111,8 +121,10 @@ mapping.
 ## Recommended practice
 
 1. Set an explicit dataset seed for case builders, stochastic loads, and effects.
-2. Store the generated Zarr metadata with the dataset.
-3. Record the environment or lock file alongside important datasets.
-4. Use only supplied generators instead of `np.random` globals.
-5. Compare serial and parallel generation in tests for custom components.
-6. Treat case or builder changes as dataset-version changes.
+2. Select `Record.metadata.generation` and `Record.metadata.seed` for datasets
+   that must carry their generation provenance.
+3. Store the generated Zarr metadata with the dataset.
+4. Record the environment or lock file alongside important datasets.
+5. Use only supplied generators instead of `np.random` globals.
+6. Compare serial and parallel generation in tests for custom components.
+7. Treat case or builder changes as dataset-version changes.

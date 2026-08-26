@@ -1,7 +1,8 @@
-"""Synthetic structural-dynamics datasets with complete physical ground truth."""
+"""Synthetic structural-dynamics datasets with selectable physical ground truth."""
 
 from . import datasets, loads, sensors, systems
 from .datasets import (
+    Record,
     StructuralDataset,
     StructuralSample,
     generate_dataset,
@@ -13,10 +14,13 @@ from .systems import (
     MDOFSystem,
     ShearBuilding,
 )
+from .types import CaseValue
 
 __all__ = [
     "Beam",
+    "CaseValue",
     "MDOFSystem",
+    "Record",
     "ShearBuilding",
     "SimulationResult",
     "SimulationSpec",

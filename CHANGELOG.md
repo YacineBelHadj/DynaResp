@@ -4,6 +4,27 @@ All notable changes to DynaResp are documented in this file.
 
 ## Unreleased
 
+## 0.5.0 - 2026-08-26
+
+### Added
+
+- Typed `Record` selector families for choosing exactly which simulation,
+  coordinate, case-parameter, and metadata fields a dataset retains.
+- `storage_dtype` support for compact floating-point storage while preserving
+  integer case identifiers and sample seeds.
+
+### Changed
+
+- Dataset schema version 4 validates and exposes partial records without
+  requiring signals, mode shapes, response histories, loads, or system matrices.
+- Dataset generation now filters complete simulation results only at the
+  recording seam and casts only the selected floating-point values.
+- `generate_dataset()` now requires an explicit `record` selection.
+
+### Removed
+
+- Schema-version-3 dataset compatibility.
+
 ## 0.4.1 - 2026-08-25
 
 ### Changed

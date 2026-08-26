@@ -58,12 +58,20 @@ dataset = dr.generate_dataset(
     sensors=[dr.sensors.Accelerometer(position=i) for i in positions],
     time=time,
     positions=positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.case_parameter,
+        dr.Record.time,
+        dr.Record.positions,
+    ],
     seed=42,
 )
 ```
 
-Loads, simulations, and datasets require explicit axes. This keeps every run
-self-contained and avoids process-wide numerical state.
+Loads and simulations require explicit axes. Dataset generation also requires
+the axes as simulation inputs, but stores them only when `Record.time` and
+`Record.positions` are selected. This keeps every run self-contained without
+silently retaining unwanted arrays.
 
 Continue with [loads](guides/excitation.md), the
 [finite-element beam](guides/beam.md), or

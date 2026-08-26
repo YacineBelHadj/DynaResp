@@ -3,17 +3,48 @@ from __future__ import annotations
 import json
 import pickle
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 
-from dynaresp import StructuralDataset, generate_dataset, loads, sensors, systems
+import dynaresp.datasets.generation as generation_module
+from dynaresp import (
+    Record,
+    SimulationResult,
+    SimulationSpec,
+    StructuralDataset,
+    generate_dataset,
+    loads,
+    sensors,
+    systems,
+)
 from dynaresp.datasets import BeamDamage, parameter_grid
 from dynaresp.datasets.core import _import_zarr
+
+COMPLETE_RECORD = (
+    Record.signal,
+    Record.clean_signal,
+    Record.response.displacement,
+    Record.response.velocity,
+    Record.response.acceleration,
+    Record.system_parameter.mass_matrix,
+    Record.system_parameter.damping_matrix,
+    Record.system_parameter.stiffness_matrix,
+    Record.modal_parameter.frequencies_hz,
+    Record.modal_parameter.mode_shapes,
+    Record.load.force,
+    Record.load.values,
+    Record.metadata.seed,
+    Record.metadata.generation,
+    Record.case_parameter,
+    Record.time,
+    Record.positions,
+)
 
 
 def random_case(rng: np.random.Generator) -> dict[str, ArrayLike]:
@@ -50,6 +81,8 @@ def make_dataset(
     seed: int | None = None,
     workers: int = 1,
     output: Path | None = None,
+    record: Sequence[Any] = COMPLETE_RECORD,
+    storage_dtype: DTypeLike = np.float64,
 ) -> StructuralDataset:
     return generate_dataset(
         n_samples=n_samples,
@@ -64,6 +97,8 @@ def make_dataset(
         ],
         time=np.arange(20, dtype=np.float64) / 40.0,
         positions=np.asarray([0.0, 1.0]),
+        record=record,
+        storage_dtype=storage_dtype,
         output=output,
         seed=seed,
         workers=workers,
@@ -89,6 +124,162 @@ def test_in_memory_dataset_exposes_complete_structural_sample() -> None:
     np.testing.assert_array_equal(dataset[-1].signal, dataset[3].signal)
 
 
+@pytest.mark.parametrize(
+    ("selector", "expected_paths"),
+    [
+        (Record.signal, {"signal"}),
+        (Record.clean_signal, {"clean_signal"}),
+        (Record.response.displacement, {"response/displacement"}),
+        (Record.response.velocity, {"response/velocity"}),
+        (Record.response.acceleration, {"response/acceleration"}),
+        (Record.system_parameter.mass_matrix, {"system/mass_matrix"}),
+        (Record.system_parameter.damping_matrix, {"system/damping_matrix"}),
+        (Record.system_parameter.stiffness_matrix, {"system/stiffness_matrix"}),
+        (Record.modal_parameter.frequencies_hz, {"modal/frequencies_hz"}),
+        (Record.modal_parameter.mode_shapes, {"modal/mode_shapes"}),
+        (Record.load.force, {"load/force"}),
+        (Record.load.values, {"load/values"}),
+        (Record.metadata.seed, {"metadata/seed"}),
+        (
+            Record.case_parameter,
+            {
+                "parameters/masses",
+                "parameters/damping_ratio",
+                "parameters/load_rms",
+            },
+        ),
+        (Record.time, {"time"}),
+        (Record.positions, {"positions"}),
+        (Record.metadata.generation, set()),
+    ],
+)
+def test_each_record_leaf_is_independently_selectable(
+    selector: Any,
+    expected_paths: set[str],
+) -> None:
+    dataset = make_dataset(n_samples=1, seed=3, record=[selector])
+
+    assert len(dataset) == 1
+    assert set(dataset._arrays) == expected_paths
+    _ = dataset[0]
+    assert ("generation" in dataset.metadata) == (
+        selector == Record.metadata.generation
+    )
+
+
+def test_record_is_required_and_only_accepts_leaf_fields() -> None:
+    with pytest.raises(TypeError, match="record"):
+        generate_dataset(  # type: ignore[call-arg]
+            n_samples=1,
+            system_builder=lambda case: systems.ShearBuilding([1.0], [10.0]),
+            load_builder=lambda case: loads.WhiteNoise(rms=1.0),
+            sensors=[],
+            time=np.arange(10, dtype=np.float64) / 10.0,
+            positions=[0.0],
+        )
+
+    with pytest.raises(ValueError, match="at least one"):
+        make_dataset(n_samples=1, record=[])
+
+    non_leaf_records = (
+        [Record.response],
+        [Record.system_parameter],
+        [Record.modal_parameter],
+        [Record.load],
+        [Record.metadata],
+        ["signal"],
+    )
+    for record in non_leaf_records:
+        with pytest.raises(TypeError, match="leaf fields"):
+            make_dataset(n_samples=1, record=record)
+
+
+def test_torch_target_uses_case_name_when_it_matches_a_physics_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = generate_dataset(
+        cases=[{"force": 2}],
+        system_builder=lambda case: systems.ShearBuilding([1.0], [10.0]),
+        load_builder=lambda case: loads.WhiteNoise(rms=float(case["force"])),
+        sensors=[],
+        time=np.arange(10, dtype=np.float64) / 10.0,
+        positions=[0.0],
+        record=[Record.load.force, Record.case_parameter],
+    )
+    fake_torch = SimpleNamespace(
+        float32=np.float32,
+        as_tensor=lambda values, dtype: np.asarray(values, dtype=dtype),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    sample = dataset[0]
+    assert np.asarray(dataset.sample_field(sample, "force")).shape == (1, 10)
+    inputs, target = dataset.to_torch(inputs="force", targets="force")[0]  # type: ignore[index]
+    assert inputs.shape == (1, 10)
+    assert target.shape == ()
+    assert target == 2.0
+
+
+def test_partial_schema_validates_bookkeeping_and_shared_dimensions() -> None:
+    def metadata(*record: str, arrays: Sequence[str]) -> dict[str, object]:
+        return {
+            "schema_version": 4,
+            "n_samples": 2,
+            "record": list(record),
+            "storage_dtype": "float64",
+            "parameter_keys": {},
+            "target_keys": {},
+            "array_keys": list(arrays),
+        }
+
+    time_mismatch = {
+        "signal": np.zeros((2, 1, 10)),
+        "response/displacement": np.zeros((2, 3, 11)),
+    }
+    with pytest.raises(ValueError, match="time coordinate"):
+        StructuralDataset(
+            time_mismatch,
+            metadata(*time_mismatch, arrays=list(time_mismatch)),
+        )
+
+    position_mismatch = {
+        "modal/mode_shapes": np.zeros((2, 2, 3)),
+        "load/values": np.zeros((2, 4, 10)),
+    }
+    with pytest.raises(ValueError, match="positions"):
+        StructuralDataset(
+            position_mismatch,
+            metadata(*position_mismatch, arrays=list(position_mismatch)),
+        )
+
+    with pytest.raises(ValueError, match="record metadata"):
+        StructuralDataset(
+            {},
+            {
+                "schema_version": 4,
+                "n_samples": 1,
+                "array_keys": [],
+                "storage_dtype": "float64",
+                "parameter_keys": {},
+                "target_keys": {},
+            },
+        )
+
+    with pytest.raises(ValueError, match="storage_dtype"):
+        StructuralDataset(
+            {"signal": np.zeros((1, 1, 10))},
+            {
+                "schema_version": 4,
+                "n_samples": 1,
+                "record": ["signal"],
+                "array_keys": ["signal"],
+                "storage_dtype": "float32",
+                "parameter_keys": {},
+                "target_keys": {},
+            },
+        )
+
+
 def test_case_builder_generation_is_seed_and_worker_independent() -> None:
     serial = make_dataset(n_samples=6, seed=123, workers=1)
     parallel = make_dataset(n_samples=6, seed=123, workers=2)
@@ -110,6 +301,7 @@ def test_case_builder_generation_is_seed_and_worker_independent() -> None:
             sensors=[],
             time=np.arange(10, dtype=np.float64) / 10.0,
             positions=[0.0, 1.0],
+            record=COMPLETE_RECORD,
             seed=123,
         )
 
@@ -132,6 +324,142 @@ def test_zarr_generation_is_incremental_lazy_and_reopenable(tmp_path: Path) -> N
         generated[1].system["stiffness_matrix"],  # type: ignore[arg-type]
         reopened[1].system["stiffness_matrix"],  # type: ignore[arg-type]
     )
+
+
+def test_compact_float32_zarr_round_trip_casts_only_floating_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_run_simulation = generation_module.run_simulation
+    simulated: list[SimulationResult] = []
+
+    def checked_run_simulation(
+        spec: SimulationSpec,
+        *,
+        rng: np.random.Generator,
+    ) -> SimulationResult:
+        result = original_run_simulation(spec, rng=rng)
+        simulated.append(result)
+        return result
+
+    monkeypatch.setattr(generation_module, "run_simulation", checked_run_simulation)
+    output = tmp_path / "compact.zarr"
+    first_case = {
+        "masses": np.asarray([1000.0, 900.0], dtype=np.float64),
+        "damping_ratio": np.float64(0.02),
+        "load_rms": np.float64(10.0),
+        "monitoring_index": np.int16(7),
+        "load_identifiers": np.asarray([2, 3], dtype=np.int8),
+    }
+    generated = generate_dataset(
+        cases=[
+            first_case,
+            {
+                **first_case,
+                "monitoring_index": np.int32(8),
+                "load_identifiers": np.asarray([1000, 4], dtype=np.int16),
+            },
+        ],
+        system_builder=build_system,
+        load_builder=build_load,
+        sensors=[sensors.Accelerometer(position=0)],
+        time=np.arange(5_000, dtype=np.float64) / 200.0,
+        positions=np.asarray([0.0, 1.0]),
+        record=[
+            Record.signal,
+            Record.modal_parameter.frequencies_hz,
+            Record.metadata.seed,
+            Record.metadata.generation,
+            Record.case_parameter,
+            Record.time,
+        ],
+        storage_dtype=np.float32,
+        output=output,
+        seed=42,
+    )
+    reopened = StructuralDataset.open(output)
+
+    assert len(simulated) == 2
+    calculation_arrays = tuple(
+        array
+        for full_result in simulated
+        for array in (
+            full_result.time,
+            full_result.positions,
+            full_result.signal,
+            full_result.clean_signal,
+            full_result.displacement,
+            full_result.velocity,
+            full_result.acceleration,
+            full_result.force,
+            full_result.load_values,
+            full_result.mass_matrix,
+            full_result.damping_matrix,
+            full_result.stiffness_matrix,
+            full_result.frequencies,
+            full_result.mode_shapes,
+        )
+    )
+    assert all(array.dtype == np.dtype(np.float64) for array in calculation_arrays)
+
+    expected_paths = {
+        "signal",
+        "modal/frequencies_hz",
+        "metadata/seed",
+        "parameters/masses",
+        "parameters/damping_ratio",
+        "parameters/load_rms",
+        "parameters/monitoring_index",
+        "parameters/load_identifiers",
+        "time",
+    }
+    assert set(generated._arrays) == expected_paths
+    assert set(reopened.metadata["array_keys"]) == expected_paths  # type: ignore[arg-type]
+    assert reopened.metadata["schema_version"] == 4
+    for path in (
+        "signal",
+        "modal/frequencies_hz",
+        "parameters/masses",
+        "parameters/damping_ratio",
+        "parameters/load_rms",
+        "time",
+    ):
+        assert np.dtype(reopened._arrays[path].dtype) == np.dtype(np.float32)
+    assert np.dtype(reopened._arrays["parameters/monitoring_index"].dtype) == np.dtype(
+        np.int64
+    )
+    assert np.dtype(reopened._arrays["parameters/load_identifiers"].dtype) == np.dtype(
+        np.int64
+    )
+    assert np.dtype(reopened._arrays["metadata/seed"].dtype) == np.dtype(np.uint64)
+
+    sample = reopened[0]
+    assert sample.signal is not None
+    assert sample.clean_signal is None
+    assert sample.positions is None
+    assert set(sample.modal) == {"frequencies_hz"}
+    assert not {"mass_matrix", "damping_matrix", "stiffness_matrix"} & set(
+        sample.system
+    )
+    assert not {"force", "values"} & set(sample.load)
+    assert sample.metadata["generation"] == reopened.metadata["generation"]
+    assert sample.metadata["seed"] == int(reopened._arrays["metadata/seed"][0])
+    assert reopened.metadata["parameter_keys"] == reopened.metadata["target_keys"]
+    assert isinstance(sample.target["monitoring_index"], (int, np.integer))
+    assert np.asarray(sample.target["load_identifiers"]).dtype.kind in "iu"
+    np.testing.assert_array_equal(
+        reopened[1].target["load_identifiers"],
+        [1000, 4],
+    )
+    parameters = sample.metadata["parameters"]
+    assert isinstance(parameters, Mapping)
+    assert sample.target.keys() == parameters.keys()
+    for name in sample.target:
+        np.testing.assert_array_equal(sample.target[name], parameters[name])
+    with pytest.raises(KeyError, match="not recorded"):
+        _ = reopened.positions
+    with pytest.raises(KeyError, match="not recorded"):
+        reopened.sample_field(sample, "mass_matrix")
 
 
 def test_damage_targets_and_generation_are_saved_with_beam_samples() -> None:
@@ -163,6 +491,7 @@ def test_damage_targets_and_generation_are_saved_with_beam_samples() -> None:
         sensors=[sensors.Accelerometer(position=2.0)],
         time=np.arange(10, dtype=np.float64) / 50.0,
         positions=np.linspace(0.0, 5.0, 101),
+        record=COMPLETE_RECORD,
         seed=10,
     )
     sample = dataset[0]
@@ -182,6 +511,7 @@ def test_numpy_generated_correlated_cases_are_automatic_ground_truth() -> None:
         sensors=[],
         time=np.arange(10, dtype=np.float64) / 10.0,
         positions=[0.0, 1.0],
+        record=COMPLETE_RECORD,
         seed=4,
     )
 
@@ -214,6 +544,7 @@ def test_explicit_parameter_grid_controls_values_without_sampling() -> None:
         sensors=[sensors.Accelerometer(position=0)],
         time=np.arange(10, dtype=np.float64) / 10.0,
         positions=[0.0],
+        record=COMPLETE_RECORD,
         seed=8,
         workers=2,
     )
@@ -263,6 +594,7 @@ def test_builders_receive_the_same_plain_copied_dictionary() -> None:
         sensors=[],
         time=np.arange(10, dtype=np.float64) / 10.0,
         positions=[0.0, 1.0],
+        record=COMPLETE_RECORD,
     )
 
     assert received_cases[0] is received_cases[1]
@@ -286,6 +618,7 @@ def test_n_samples_without_variability_repeats_empty_mappings() -> None:
         sensors=[],
         time=np.arange(10, dtype=np.float64) / 10.0,
         positions=[0.0],
+        record=COMPLETE_RECORD,
         seed=2,
     )
 
@@ -301,6 +634,7 @@ def test_explicit_cases_validate_shape_and_count() -> None:
         "sensors": [sensors.Accelerometer(position=0)],
         "time": np.arange(10, dtype=np.float64) / 10.0,
         "positions": [0.0],
+        "record": COMPLETE_RECORD,
     }
     with pytest.raises(ValueError, match="required"):
         generate_dataset(**{**arguments, "cases": None})  # type: ignore[arg-type]
@@ -492,7 +826,7 @@ def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="one entry per sample"):
         StructuralDataset(invalid_samples, dataset.metadata)
 
-    invalid_schema = {**dataset.metadata, "schema_version": 999}
+    invalid_schema = {**dataset.metadata, "schema_version": 3}
     with pytest.raises(ValueError, match="schema_version"):
         StructuralDataset(arrays, invalid_schema)
 
@@ -557,6 +891,16 @@ def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
             positions=dataset.positions,
             metadata=dataset.metadata,
         )
+    changed_dtype = dict(first_record)
+    changed_dtype["signal"] = first_record["signal"].astype(np.float32)
+    with pytest.raises(ValueError, match="signal changed dtype"):
+        StructuralDataset.from_records(
+            [first_record, changed_dtype],
+            n_samples=2,
+            time=dataset.time,
+            positions=dataset.positions,
+            metadata=dataset.metadata,
+        )
 
     import zarr
 
@@ -577,7 +921,7 @@ def test_dataset_validation_and_record_errors(tmp_path: Path) -> None:
     make_dataset(n_samples=1, seed=3, output=schema_output)
     schema_group = zarr.open_group(str(schema_output), mode="a")
     stored = json.loads(schema_group.attrs["metadata_json"])
-    stored["schema_version"] = 999
+    stored["schema_version"] = 3
     schema_group.attrs["metadata_json"] = json.dumps(stored)
     with pytest.raises(ValueError, match="schema_version"):
         StructuralDataset.open(schema_output)
@@ -646,6 +990,7 @@ def test_zarr_supports_an_empty_sensor_axis(tmp_path: Path) -> None:
         sensors=[],
         time=np.arange(10, dtype=np.float64) / 10.0,
         positions=[0.0],
+        record=COMPLETE_RECORD,
         output=tmp_path / "no-sensors.zarr",
         seed=1,
     )
@@ -663,6 +1008,7 @@ def test_callable_generation_validation_and_failures() -> None:
         "sensors": sensor_list,
         "time": np.arange(10, dtype=np.float64) / 10.0,
         "positions": np.asarray([0.0]),
+        "record": COMPLETE_RECORD,
     }
 
     invalid_arguments = [
@@ -677,6 +1023,7 @@ def test_callable_generation_validation_and_failures() -> None:
         {**valid, "seed": True},
         {**valid, "seed": 1.5},
         {**valid, "seed": "1"},
+        {**valid, "storage_dtype": np.int32},
     ]
     for arguments in invalid_arguments:
         with pytest.raises((TypeError, ValueError)):

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 
 FloatArray = NDArray[np.float64]
+NumericArray = NDArray[np.integer[Any] | np.floating[Any]]
+CaseValue: TypeAlias = int | float | NumericArray
 
 
 class ObservationModel(Protocol):

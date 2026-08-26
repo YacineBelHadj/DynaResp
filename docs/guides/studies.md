@@ -2,8 +2,8 @@
 
 <p class="lead">
 Build each structural realization in ordinary Python. You supply one parameter
-mapping per realization; DynaResp runs the builders and stores the complete
-response together with those case values.
+mapping per realization; DynaResp runs the complete simulation and records only
+the result fields and case values you select.
 </p>
 
 ## Define cases and builders
@@ -62,20 +62,80 @@ dataset = dr.generate_dataset(
     sensors=layout,
     time=time,
     positions=positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.modal_parameter.frequencies_hz,
+        dr.Record.case_parameter,
+        dr.Record.time,
+        dr.Record.positions,
+        dr.Record.metadata.seed,
+        dr.Record.metadata.generation,
+    ],
+    storage_dtype=np.float32,
     seed=42,
     workers=4,
 )
 ```
 
 `system_builder` must return a `StructuralSystem`; `load_builder` must return a
-`Load`. Every numeric case value becomes a `sample.target` entry and is stored
-under `parameters/`. Sensors are supplied directly; case generation,
-stochastic loads, and effects use a reproducible per-sample generator derived
-from the dataset `seed`.
+`Load`. Sensors are supplied directly; case generation, stochastic loads, and
+effects use a reproducible per-sample generator derived from the dataset
+`seed`.
+
+## Select recorded fields
+
+`record` is required. It accepts typed leaf fields from `Record`, grouped into
+`response`, `system_parameter`, `modal_parameter`, `load`, and `metadata`
+families. The family objects are namespaces, not selectors: use
+`Record.system_parameter.mass_matrix`, for example, rather than
+`Record.system_parameter`. See the [schema reference](schema.md) for the full
+selector tree and shapes.
+
+`Record.case_parameter` selects every numeric value in the final case mapping.
+Those values are stored once under `parameters/` and exposed through both the
+parameter and target views. Without that selector, `sample.target` and
+the parameter mappings are empty, and `parameters` is absent from
+`sample.metadata`.
+
+The selection happens after `run_simulation` has produced its normal float64
+result. It reduces the retained in-memory or Zarr dataset, but it does not skip
+solver work or change simulation precision. `storage_dtype` defaults to
+`np.float64`; another NumPy floating dtype such as `np.float32` casts only
+selected floating arrays. Integer case values and the per-sample seed keep
+exact integer values in `int64` and `uint64` storage, respectively.
+
+For example, a bridge-monitoring campaign can retain measured signals, modal
+frequencies, cases, axes, and provenance without writing response histories,
+load rasters, matrices, or mode shapes:
+
+```python
+bridge = dr.generate_dataset(
+    cases=bridge_cases,
+    system_builder=build_beam,
+    load_builder=build_bridge_load,
+    sensors=accelerometers,
+    time=time_axis,
+    positions=reporting_positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.modal_parameter.frequencies_hz,
+        dr.Record.case_parameter,
+        dr.Record.time,
+        dr.Record.positions,
+        dr.Record.metadata.seed,
+        dr.Record.metadata.generation,
+    ],
+    storage_dtype=np.float32,
+    output="data/bridge.zarr",
+    seed=42,
+    workers=4,
+)
+```
 
 Builders receive the same plain dictionary in pipeline order: system first,
 then load. A builder can add a numeric derived value, and every later stage sees
-it. The final augmented dictionary is stored as ground truth:
+it. When `Record.case_parameter` is selected, the final augmented dictionary is
+stored as ground truth:
 
 ```python
 def build_system(case):
@@ -132,6 +192,10 @@ dataset = dr.generate_dataset(
     sensors=layout,
     time=time,
     positions=positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.case_parameter,
+    ],
     seed=42,
 )
 ```
@@ -156,8 +220,9 @@ Cartesian product.
 ## Full control with NumPy
 
 Use the supplied NumPy generator for correlations, conditional models, or other
-random designs. Put every value that should be retained as ground truth in the
-returned mapping.
+random designs. Put every value that should be available to the builders in the
+returned mapping; select `Record.case_parameter` when those values should also
+be retained as ground truth.
 
 ```python
 covariance = np.array([[1.0, 0.7], [0.7, 1.0]])
@@ -180,8 +245,8 @@ def build_correlated_system(case):
 ```
 
 Builders may contain arbitrary validation and branching. All cases in one
-dataset must still contain the same parameter names and shapes and produce the
-same response shapes, because the result is rectangular.
+dataset must still contain the same parameter names and shapes, and every
+selected array must keep a stable shape because the stored result is rectangular.
 
 ## In-memory and Zarr output
 
@@ -197,6 +262,16 @@ dataset = dr.generate_dataset(
     sensors=layout,
     time=time,
     positions=positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.modal_parameter.frequencies_hz,
+        dr.Record.case_parameter,
+        dr.Record.time,
+        dr.Record.positions,
+        dr.Record.metadata.seed,
+        dr.Record.metadata.generation,
+    ],
+    storage_dtype=np.float32,
     output="data/building.zarr",
     seed=42,
     workers=8,
@@ -217,13 +292,18 @@ sample = dataset[500]
 sample = dataset[0]
 
 sample.signal
-sample.clean_signal
 sample.target
-sample.system
-sample.modal
-sample.load
-sample.metadata
+sample.modal["frequencies_hz"]
+sample.time
+sample.positions
+sample.metadata["seed"]
+sample.metadata["generation"]
 ```
+
+Unrecorded scalar fields on `StructuralSample` are `None`; unrecorded grouped
+fields are absent from the `system`, `modal`, and `load` dictionaries. Accessing
+an unrecorded dataset property or requesting it through an adapter raises a
+clear `KeyError`.
 
 Machine-learning and analysis views remain available:
 
@@ -231,7 +311,7 @@ Machine-learning and analysis views remain available:
 torch_dataset = dataset.to_torch(
     inputs="signal",
     targets="damping_ratio",
-    extras=["frequencies", "stiffness_matrix"],
+    extras=["frequencies"],
 )
 labeled = dataset.to_xarray()
 properties = dataset.properties()
@@ -252,4 +332,4 @@ train = BeamDamage(
 
 This predefined dataset uses the same public builder API and fixed seeds. Its
 beam targets include `damaged_element` and `stiffness_reduction`; inspect
-`sample.target` for the complete parameter set.
+`sample.target` for its recorded parameter set.

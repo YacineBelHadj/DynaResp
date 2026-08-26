@@ -5,8 +5,9 @@
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue.svg)](https://yacinebelhadj.github.io/DynaResp/)
 [![License](https://img.shields.io/pypi/l/dynaresp.svg)](LICENSE)
 
-DynaResp generates synthetic structural-dynamics datasets with complete
-physical ground truth. Its high-level workflow is deliberately small:
+DynaResp generates synthetic structural-dynamics datasets with explicitly
+selected measurements and physical ground truth. Its high-level workflow is
+deliberately small:
 
 ```text
 system + load + sensors -> simulation -> dataset -> Zarr / PyTorch / xarray
@@ -14,8 +15,8 @@ system + load + sensors -> simulation -> dataset -> Zarr / PyTorch / xarray
 
 The package handles matrix assembly, beam discretization, modal projection,
 time integration, measurement effects, deterministic sampling, and incremental
-storage. The user keeps direct access to the physical matrices, modal
-properties, clean response, and sampled parameters.
+storage. A simulation still computes the complete physical result; dataset
+generation retains only the fields the user selects.
 
 ## Install
 
@@ -160,6 +161,16 @@ dataset = dr.generate_dataset(
     sensors=[dr.sensors.Accelerometer(position=i) for i in range(3)],
     time=time,
     positions=positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.modal_parameter.frequencies_hz,
+        dr.Record.case_parameter,
+        dr.Record.time,
+        dr.Record.positions,
+        dr.Record.metadata.seed,
+        dr.Record.metadata.generation,
+    ],
+    storage_dtype=np.float32,
     output="data/shear-building.zarr",
     seed=42,
     workers=4,
@@ -198,6 +209,10 @@ dataset = dr.generate_dataset(
     sensors=[dr.sensors.Accelerometer(position=i) for i in range(3)],
     time=time,
     positions=positions,
+    record=[
+        dr.Record.signal,
+        dr.Record.case_parameter,
+    ],
     seed=42,
 )
 ```
@@ -208,8 +223,16 @@ correlated populations, pass `case_builder(rng)`, which returns one mapping per
 sample using DynaResp's deterministic NumPy generator. `cases` and
 `case_builder` are mutually exclusive; `case_builder` requires `n_samples`.
 The system and load builders receive the same mutable dictionary in that order,
-so either can append numeric derived values that flow to later stages and into
+so either can append numeric derived values that flow to later stages. Selecting
+`Record.case_parameter` stores those final values once and exposes them through
 `sample.target`.
+
+`record` is required and accepts typed leaf fields from `Record`. The family
+objects organize related leaves; for example, select
+`Record.modal_parameter.frequencies_hz`, not `Record.modal_parameter`. The
+simulation runs in its normal float64 pipeline, then the selected floating
+arrays are cast to `storage_dtype` at the recording boundary. Integer case
+values use lossless `int64` storage, and `metadata/seed` remains `uint64`.
 
 When `output` is provided, samples are written incrementally to Zarr and are
 not accumulated in RAM. Every sample seed is derived only from the dataset seed
@@ -223,10 +246,9 @@ dataset = StructuralDataset.open("data/shear-building.zarr")
 sample = dataset[172]
 
 print(sample.signal)
-print(sample.clean_signal)
 print(sample.target)
-print(sample.system["mass_matrix"])
 print(sample.modal["frequencies_hz"])
+print(sample.time)
 print(sample.metadata["seed"])
 ```
 
@@ -249,8 +271,8 @@ damaged = dr.Beam(
 ```python
 torch_dataset = dataset.to_torch(
     inputs="signal",
-    targets="stiffness_reduction",
-    extras=["frequencies", "stiffness_matrix"],
+    targets="damping_ratio",
+    extras=["frequencies"],
 )
 
 xarray_dataset = dataset.to_xarray()
@@ -304,7 +326,8 @@ uses fixed random seeds, and runs from top to bottom.
 - Beams use two-node bending elements followed by modal reduction.
 - Moving wheels are prescribed forces, not coupled vehicle--bridge interaction.
 - Runner contacts are a deliberately idealized sequence of half-sine impulses.
-- Sensor effects alter measurements only; `clean_signal` remains available.
+- Sensor effects alter measurements only; `clean_signal` can be recorded when
+  the noise-free measurement is needed.
 
 ## Development
 

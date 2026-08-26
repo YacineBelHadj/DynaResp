@@ -6,11 +6,12 @@ for in-memory and lazy Zarr-backed results.
 """
 
 from .core import StructuralDataset, StructuralSample
-from .generation import generate_dataset, parameter_grid
+from .generation import Record, generate_dataset, parameter_grid
 from .predefined import BeamDamage
 
 __all__ = [
     "BeamDamage",
+    "Record",
     "StructuralDataset",
     "StructuralSample",
     "generate_dataset",

@@ -8,27 +8,58 @@ import shutil
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Self
 
 import numpy as np
 
 from dynaresp.axes import validate_positions, validate_time
-from dynaresp.types import FloatArray
 
 Array = Any
 
+_COORDINATE_PATHS = {"time", "positions"}
+_PHYSICS_PATHS = {
+    "signal",
+    "clean_signal",
+    "response/displacement",
+    "response/velocity",
+    "response/acceleration",
+    "system/mass_matrix",
+    "system/damping_matrix",
+    "system/stiffness_matrix",
+    "modal/frequencies_hz",
+    "modal/mode_shapes",
+    "load/force",
+    "load/values",
+    "metadata/seed",
+}
+_RECORD_PATHS = _COORDINATE_PATHS | _PHYSICS_PATHS | {"parameters", "metadata"}
+_FIELD_ALIASES = {
+    "frequencies": "modal/frequencies_hz",
+    "frequencies_hz": "modal/frequencies_hz",
+    "mode_shapes": "modal/mode_shapes",
+    "displacement": "response/displacement",
+    "velocity": "response/velocity",
+    "acceleration": "response/acceleration",
+    "mass_matrix": "system/mass_matrix",
+    "damping_matrix": "system/damping_matrix",
+    "stiffness_matrix": "system/stiffness_matrix",
+    "force": "load/force",
+    "load_values": "load/values",
+}
 
-def _as_sample_value(value: Array) -> float | FloatArray:
+
+def _as_sample_value(value: Array) -> object:
     array = np.asarray(value)
     if array.ndim == 0:
-        return float(array)
-    return np.asarray(array, dtype=np.float64)
+        return array[()]
+    return array
 
 
 @dataclass(frozen=True)
 class StructuralSample:
-    """One measured signal and all physical ground truth that produced it.
+    """One realization containing only the fields selected for storage.
 
     ``signal`` and ``clean_signal`` have shape ``(sensors, time)``. System
     matrices use ``(degrees_of_freedom, degrees_of_freedom)``; modal shapes use
@@ -41,13 +72,13 @@ class StructuralSample:
     contained NumPy arrays and dictionaries are ordinary mutable objects.
     """
 
-    signal: FloatArray
-    clean_signal: FloatArray
-    time: FloatArray
-    positions: FloatArray
-    target: dict[str, float | FloatArray]
+    signal: Array | None
+    clean_signal: Array | None
+    time: Array | None
+    positions: Array | None
+    target: dict[str, object]
     system: dict[str, object]
-    modal: dict[str, FloatArray]
+    modal: dict[str, object]
     load: dict[str, object]
     metadata: dict[str, object]
 
@@ -80,17 +111,21 @@ class TorchStructuralDataset:
     def __getitem__(self, index: int) -> object:
         import torch
 
-        sample = self.source[index]
-
-        def tensor(name: str) -> object:
-            values = np.asarray(self.source.sample_field(sample, name))
+        def tensor(name: str, *, logical_first: bool = False) -> object:
+            values = np.asarray(
+                self.source._sample_field_at(
+                    index,
+                    name,
+                    logical_first=logical_first,
+                )
+            )
             return torch.as_tensor(values, dtype=torch.float32)
 
         if not self.extras:
-            return tensor(self.inputs), tensor(self.targets)
+            return tensor(self.inputs), tensor(self.targets, logical_first=True)
         result = {
             "signal": tensor(self.inputs),
-            "target": tensor(self.targets),
+            "target": tensor(self.targets, logical_first=True),
         }
         result.update({name: tensor(name) for name in self.extras})
         return result
@@ -99,20 +134,21 @@ class TorchStructuralDataset:
 class StructuralDataset:
     """Validated, indexable collection of structural simulations.
 
-    Schema version 3 stores ``time`` and ``positions`` once. Every other array
-    begins with the sample dimension; signals use ``(sample, sensor, time)``,
-    responses use ``(sample, degrees_of_freedom, time)``, and modal shapes use
-    ``(sample, mode, position)``.
+    Schema version 4 stores only explicitly selected arrays. Shared ``time`` and
+    ``positions`` coordinates have no sample dimension; every selected sample
+    array begins with it. Signals use ``(sample, sensor, time)``, responses use
+    ``(sample, degrees_of_freedom, time)``, and modal shapes use
+    ``(sample, mode, position)``. ``metadata["n_samples"]`` remains authoritative
+    even when no sample arrays were selected.
 
     In-memory arrays are ordinary NumPy arrays. Arrays opened from Zarr remain
     lazy until a property, sample, or analysis adapter materializes them.
     Logical parameter and target names are resolved through ``parameter_keys``
     and ``target_keys`` metadata instead of inferred from path prefixes. This
-    keeps schema-v3 stores compatible whether a target has a dedicated
-    ``target/...`` array or refers to a parameter array.
+    keeps parameter and target views independent of their physical paths.
     """
 
-    schema_version = 3
+    schema_version = 4
 
     def __init__(
         self,
@@ -124,6 +160,7 @@ class StructuralDataset:
         self._arrays = dict(arrays)
         self.metadata = dict(metadata)
         self._store = store
+        self._n_samples = 0
         self._validate()
 
     def _validate(self) -> None:
@@ -132,92 +169,239 @@ class StructuralDataset:
             raise ValueError(
                 f"unsupported dataset schema_version; expected {self.schema_version}"
             )
-        required = {
-            "time",
-            "positions",
-            "signal",
-            "clean_signal",
+        recorded_count = self.metadata.get("n_samples")
+        if (
+            isinstance(recorded_count, bool)
+            or not isinstance(recorded_count, Integral)
+            or recorded_count < 1
+        ):
+            raise ValueError("dataset metadata n_samples must be a positive integer")
+        n_samples = int(recorded_count)
+        self._n_samples = n_samples
+
+        record = self._selected_paths()
+        storage_dtype = self._storage_dtype()
+        if "parameter_keys" not in self.metadata or "target_keys" not in self.metadata:
+            raise ValueError(
+                "dataset metadata must define parameter_keys and target_keys"
+            )
+
+        parameter_paths = self._metadata_paths("parameter_keys")
+        target_paths = self._metadata_paths("target_keys")
+        if parameter_paths != target_paths:
+            raise ValueError("dataset parameter_keys and target_keys must match")
+        if any(not path.startswith("parameters/") for path in parameter_paths.values()):
+            raise ValueError("dataset parameter paths must use the parameters group")
+        if "parameters" not in record and parameter_paths:
+            raise ValueError("dataset did not select case parameters")
+        if ("generation" in self.metadata) != ("metadata" in record):
+            raise ValueError("dataset generation metadata does not match record")
+        known_paths = (
+            _COORDINATE_PATHS
+            | _PHYSICS_PATHS
+            | set(parameter_paths.values())
+            | set(target_paths.values())
+        )
+        unknown = self._arrays.keys() - known_paths
+        if unknown:
+            raise ValueError(f"dataset contains unknown arrays: {sorted(unknown)}")
+
+        array_keys = self.metadata.get("array_keys")
+        if (
+            not isinstance(array_keys, list)
+            or any(not isinstance(name, str) for name in array_keys)
+            or len(set(array_keys)) != len(array_keys)
+        ):
+            raise TypeError("dataset array_keys metadata is invalid")
+        missing = set(array_keys) - self._arrays.keys()
+        if missing:
+            raise ValueError(f"dataset is missing arrays: {sorted(missing)}")
+        unlisted = self._arrays.keys() - set(array_keys)
+        if unlisted:
+            raise ValueError(
+                f"dataset contains arrays absent from array_keys: {sorted(unlisted)}"
+            )
+
+        selected_arrays = record - {"parameters", "metadata"}
+        static_arrays = self._arrays.keys() & (_COORDINATE_PATHS | _PHYSICS_PATHS)
+        missing_selected = selected_arrays - self._arrays.keys()
+        if missing_selected:
+            raise ValueError(f"dataset is missing arrays: {sorted(missing_selected)}")
+        unselected = static_arrays - selected_arrays
+        if unselected:
+            raise ValueError(
+                f"dataset contains unselected arrays: {sorted(unselected)}"
+            )
+
+        for name, array in self._arrays.items():
+            dtype = np.dtype(array.dtype)
+            if dtype.kind == "f" and dtype != storage_dtype:
+                raise ValueError(f"{name} dtype does not match dataset storage_dtype")
+
+        for name, array in self._arrays.items():
+            shape = tuple(array.shape)
+            if name not in _COORDINATE_PATHS and (not shape or shape[0] != n_samples):
+                raise ValueError(f"{name} must contain one entry per sample")
+
+        if "time" in self._arrays and len(self._arrays["time"].shape) != 1:
+            raise ValueError("time must be a vector")
+        if "positions" in self._arrays and len(self._arrays["positions"].shape) != 1:
+            raise ValueError("positions must be a vector")
+
+        for name in ("signal", "clean_signal"):
+            if name in self._arrays and len(self._arrays[name].shape) != 3:
+                raise ValueError(f"{name} must have shape (samples, sensors, time)")
+        response_names = (
             "response/displacement",
             "response/velocity",
             "response/acceleration",
+        )
+        for name in response_names:
+            if name in self._arrays and len(self._arrays[name].shape) != 3:
+                raise ValueError(f"{name} must have shape (samples, dof, time)")
+        matrix_names = (
             "system/mass_matrix",
             "system/damping_matrix",
             "system/stiffness_matrix",
-            "modal/frequencies_hz",
-            "modal/mode_shapes",
-            "load/force",
-            "load/values",
-            "metadata/seed",
-        }
-        missing = required - self._arrays.keys()
-        if missing:
-            raise ValueError(f"dataset is missing arrays: {sorted(missing)}")
-        signal_shape = tuple(self._arrays["signal"].shape)
-        if len(signal_shape) != 3:
-            raise ValueError("signal must have shape (samples, sensors, time)")
-        n_samples, _, n_time = signal_shape
-        if tuple(self._arrays["clean_signal"].shape) != signal_shape:
-            raise ValueError("clean_signal must match signal")
-        if tuple(self._arrays["time"].shape) != (n_time,):
-            raise ValueError("time must match the signal time dimension")
-        validate_time(self._arrays["time"])
-        position_shape = tuple(self._arrays["positions"].shape)
-        if len(position_shape) != 1:
-            raise ValueError("positions must be a vector")
-        validate_positions(self._arrays["positions"])
-        n_positions = position_shape[0]
-        for name, array in self._arrays.items():
-            shape = tuple(array.shape)
-            if name not in {"time", "positions"} and (
-                not shape or shape[0] != n_samples
-            ):
-                raise ValueError(f"{name} must contain one entry per sample")
-
-        response_shape = tuple(self._arrays["response/displacement"].shape)
-        if len(response_shape) != 3 or response_shape[0] != n_samples:
-            raise ValueError("response arrays must have shape (samples, dof, time)")
-        _, n_dof, response_time = response_shape
-        if response_time != n_time:
-            raise ValueError("response arrays must match the signal time dimension")
-        for name in ("response/velocity", "response/acceleration"):
-            if tuple(self._arrays[name].shape) != response_shape:
-                raise ValueError(f"{name} must match response/displacement")
-        matrix_shape = (n_samples, n_dof, n_dof)
-        for name in (
-            "system/mass_matrix",
-            "system/damping_matrix",
-            "system/stiffness_matrix",
+        )
+        for name in matrix_names:
+            if name in self._arrays:
+                shape = tuple(self._arrays[name].shape)
+                if len(shape) != 3 or shape[1] != shape[2]:
+                    raise ValueError(f"{name} must have shape (samples, dof, dof)")
+        if (
+            "modal/frequencies_hz" in self._arrays
+            and len(self._arrays["modal/frequencies_hz"].shape) != 2
         ):
-            if tuple(self._arrays[name].shape) != matrix_shape:
-                raise ValueError(f"{name} must have shape (samples, dof, dof)")
-        if tuple(self._arrays["load/force"].shape) != response_shape:
-            raise ValueError("load/force must match the response arrays")
-        if tuple(self._arrays["load/values"].shape) != (
-            n_samples,
-            n_positions,
-            n_time,
-        ):
-            raise ValueError("load/values must have shape (samples, positions, time)")
-
-        frequency_shape = tuple(self._arrays["modal/frequencies_hz"].shape)
-        if len(frequency_shape) != 2 or frequency_shape[0] != n_samples:
             raise ValueError("modal/frequencies_hz must have shape (samples, modes)")
-        if tuple(self._arrays["modal/mode_shapes"].shape) != (
-            n_samples,
-            frequency_shape[1],
-            n_positions,
+        if (
+            "modal/mode_shapes" in self._arrays
+            and len(self._arrays["modal/mode_shapes"].shape) != 3
         ):
             raise ValueError(
                 "modal/mode_shapes must have shape (samples, modes, positions)"
             )
-        if tuple(self._arrays["metadata/seed"].shape) != (n_samples,):
+        for name in ("load/force", "load/values"):
+            if name in self._arrays and len(self._arrays[name].shape) != 3:
+                raise ValueError(f"{name} must have three dimensions")
+        if "metadata/seed" in self._arrays and tuple(
+            self._arrays["metadata/seed"].shape
+        ) != (n_samples,):
             raise ValueError("metadata/seed must have shape (samples,)")
 
-        recorded_count = self.metadata.get("n_samples")
-        if recorded_count is not None and recorded_count != n_samples:
-            raise ValueError("metadata n_samples does not match the arrays")
-        self._metadata_paths("parameter_keys")
-        self._metadata_paths("target_keys")
+        self._validate_related_shapes(response_names, matrix_names)
+        if "time" in self._arrays:
+            validate_time(self._arrays["time"])
+        if "positions" in self._arrays:
+            validate_positions(self._arrays["positions"])
+
+    def _selected_paths(self) -> set[str]:
+        record = self.metadata.get("record")
+        if not isinstance(record, list) or not record:
+            raise ValueError("dataset record metadata must be a non-empty list")
+        if any(not isinstance(path, str) for path in record):
+            raise TypeError("dataset record metadata must contain strings")
+        if len(set(record)) != len(record):
+            raise ValueError("dataset record metadata contains duplicates")
+        unknown = set(record) - _RECORD_PATHS
+        if unknown:
+            raise ValueError(f"dataset record metadata is invalid: {sorted(unknown)}")
+        return set(record)
+
+    def _storage_dtype(self) -> np.dtype[Any]:
+        value = self.metadata.get("storage_dtype")
+        if not isinstance(value, str):
+            raise TypeError("dataset storage_dtype metadata must be a string")
+        try:
+            dtype = np.dtype(value)
+        except (TypeError, ValueError) as error:
+            raise TypeError("dataset storage_dtype metadata is invalid") from error
+        if dtype.kind != "f":
+            raise TypeError("dataset storage_dtype metadata must be floating")
+        return dtype
+
+    def _validate_related_shapes(
+        self,
+        response_names: Sequence[str],
+        matrix_names: Sequence[str],
+    ) -> None:
+        """Validate dimensions shared by whichever related arrays were selected."""
+        if {"signal", "clean_signal"} <= self._arrays.keys() and tuple(
+            self._arrays["clean_signal"].shape
+        ) != tuple(self._arrays["signal"].shape):
+            raise ValueError("clean_signal must match signal")
+
+        time_names = (
+            "signal",
+            "clean_signal",
+            *response_names,
+            "load/force",
+            "load/values",
+        )
+        recorded_time_names = [name for name in time_names if name in self._arrays]
+        time_size = (
+            self._arrays["time"].shape[0]
+            if "time" in self._arrays
+            else self._arrays[recorded_time_names[0]].shape[-1]
+            if recorded_time_names
+            else None
+        )
+        for name in recorded_time_names:
+            if self._arrays[name].shape[-1] != time_size:
+                if name == "signal":
+                    raise ValueError("time must match the signal time dimension")
+                raise ValueError(f"{name} must match the time coordinate")
+
+        responses = [name for name in response_names if name in self._arrays]
+        if responses:
+            response_shape = tuple(self._arrays[responses[0]].shape)
+            for name in responses[1:]:
+                if tuple(self._arrays[name].shape) != response_shape:
+                    raise ValueError(f"{name} must match {responses[0]}")
+            if (
+                "load/force" in self._arrays
+                and tuple(self._arrays["load/force"].shape) != response_shape
+            ):
+                raise ValueError("load/force must match the response arrays")
+
+        matrices = [name for name in matrix_names if name in self._arrays]
+        if matrices:
+            matrix_shape = tuple(self._arrays[matrices[0]].shape)
+            for name in matrices[1:]:
+                if tuple(self._arrays[name].shape) != matrix_shape:
+                    raise ValueError(f"{name} must match {matrices[0]}")
+            if responses and matrix_shape[1] != self._arrays[responses[0]].shape[1]:
+                raise ValueError(
+                    "system matrices must match the response dof dimension"
+                )
+            if (
+                "load/force" in self._arrays
+                and matrix_shape[1] != self._arrays["load/force"].shape[1]
+            ):
+                raise ValueError(
+                    "system matrices must match the load/force dof dimension"
+                )
+
+        if {
+            "modal/frequencies_hz",
+            "modal/mode_shapes",
+        } <= self._arrays.keys() and self._arrays["modal/frequencies_hz"].shape[
+            1
+        ] != self._arrays["modal/mode_shapes"].shape[1]:
+            raise ValueError("modal/mode_shapes must match modal/frequencies_hz")
+        position_sizes = {
+            name: self._arrays[name].shape[axis]
+            for name, axis in (("modal/mode_shapes", 2), ("load/values", 1))
+            if name in self._arrays
+        }
+        n_positions = (
+            self._arrays["positions"].shape[0]
+            if "positions" in self._arrays
+            else next(iter(position_sizes.values()), None)
+        )
+        for name, size in position_sizes.items():
+            if size != n_positions:
+                raise ValueError(f"{name} must match positions")
 
     def _metadata_paths(self, key: str) -> dict[str, str]:
         """Return a validated logical-name-to-array-path metadata mapping."""
@@ -234,30 +418,35 @@ class StructuralDataset:
         return normalized
 
     def __len__(self) -> int:
-        return int(self._arrays["signal"].shape[0])
+        return self._n_samples
+
+    def _array(self, path: str) -> Array:
+        try:
+            return self._arrays[path]
+        except KeyError as error:
+            raise KeyError(f"dataset field {path!r} was not recorded") from error
 
     @property
     def signal(self) -> Array:
         """The full signal array; remains lazy for a Zarr-backed dataset."""
-        return self._arrays["signal"]
+        return self._array("signal")
 
     @property
     def clean_signal(self) -> Array:
         """The full noise-free measurement array."""
-        return self._arrays["clean_signal"]
+        return self._array("clean_signal")
 
     @property
-    def time(self) -> FloatArray:
+    def time(self) -> Array:
         """Shared simulation time coordinate."""
-        return np.asarray(self._arrays["time"], dtype=np.float64)
+        return np.asarray(self._array("time"))
 
     @property
-    def positions(self) -> FloatArray:
+    def positions(self) -> Array:
         """Shared physical-position or MDOF-index axis."""
-        return np.asarray(self._arrays["positions"], dtype=np.float64)
+        return np.asarray(self._array("positions"))
 
-    def __getitem__(self, index: int) -> StructuralSample:
-        """Materialize one realization while shared coordinates stay reusable."""
+    def _resolve_index(self, index: int) -> int:
         if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
             raise TypeError("dataset indices must be integers")
         resolved = int(index)
@@ -265,75 +454,54 @@ class StructuralDataset:
             resolved += len(self)
         if resolved < 0 or resolved >= len(self):
             raise IndexError("dataset index out of range")
+        return resolved
 
-        parameter_keys = self.metadata.get("parameter_keys", {})
-        if not isinstance(parameter_keys, Mapping):
-            raise TypeError("dataset parameter_keys metadata must be a mapping")
+    def _sample_group(self, prefix: str, index: int) -> dict[str, object]:
+        marker = f"{prefix}/"
+        return {
+            name.removeprefix(marker): np.asarray(array[index])
+            for name, array in self._arrays.items()
+            if name.startswith(marker)
+        }
+
+    def __getitem__(self, index: int) -> StructuralSample:
+        """Materialize one realization while shared coordinates stay reusable."""
+        resolved = self._resolve_index(index)
+        parameter_keys = self._metadata_paths("parameter_keys")
         parameters = {
             str(name): _as_sample_value(self._arrays[str(path)][resolved])
             for name, path in parameter_keys.items()
         }
-        target_keys = self.metadata.get("target_keys", {})
-        if not isinstance(target_keys, Mapping):
-            raise TypeError("dataset target_keys metadata must be a mapping")
+        target_keys = self._metadata_paths("target_keys")
         target = {
             str(name): _as_sample_value(self._arrays[str(path)][resolved])
             for name, path in target_keys.items()
         }
 
-        system_config = self.metadata.get("system", {})
-        system_definition = (
-            system_config.get("definition", system_config)
-            if isinstance(system_config, Mapping)
-            else system_config
-        )
-        system = {
-            "mass_matrix": np.asarray(
-                self._arrays["system/mass_matrix"][resolved], dtype=np.float64
-            ),
-            "damping_matrix": np.asarray(
-                self._arrays["system/damping_matrix"][resolved], dtype=np.float64
-            ),
-            "stiffness_matrix": np.asarray(
-                self._arrays["system/stiffness_matrix"][resolved], dtype=np.float64
-            ),
-            "properties": {"definition": system_definition},
-        }
-        modal = {
-            "frequencies_hz": np.asarray(
-                self._arrays["modal/frequencies_hz"][resolved], dtype=np.float64
-            ),
-            "mode_shapes": np.asarray(
-                self._arrays["modal/mode_shapes"][resolved], dtype=np.float64
-            ),
-        }
-        load_config = self.metadata.get("load", {})
-        load_definition = (
-            load_config.get("definition", load_config)
-            if isinstance(load_config, Mapping)
-            else load_config
-        )
-        load = {
-            "force": np.asarray(self._arrays["load/force"][resolved], dtype=np.float64),
-            "values": np.asarray(
-                self._arrays["load/values"][resolved], dtype=np.float64
-            ),
-            "definition": load_definition,
-        }
-        sample_metadata = {
-            "index": resolved,
-            "seed": int(self._arrays["metadata/seed"][resolved]),
-            "dynaresp_version": self.metadata.get("dynaresp_version", "unknown"),
-            "parameters": parameters,
-            "generation": self.metadata.get("generation", {}),
-        }
+        system = self._sample_group("system", resolved)
+        modal = self._sample_group("modal", resolved)
+        load = self._sample_group("load", resolved)
+        sample_metadata: dict[str, object] = {"index": resolved}
+        if "metadata/seed" in self._arrays:
+            sample_metadata["seed"] = int(self._arrays["metadata/seed"][resolved])
+        if parameters:
+            sample_metadata["parameters"] = parameters
+        for name in ("dynaresp_version", "generation", "sensors", "variability"):
+            if name in self.metadata:
+                sample_metadata[name] = self.metadata[name]
         return StructuralSample(
-            signal=np.asarray(self._arrays["signal"][resolved], dtype=np.float64),
-            clean_signal=np.asarray(
-                self._arrays["clean_signal"][resolved], dtype=np.float64
+            signal=(
+                np.asarray(self._arrays["signal"][resolved])
+                if "signal" in self._arrays
+                else None
             ),
-            time=self.time,
-            positions=self.positions,
+            clean_signal=(
+                np.asarray(self._arrays["clean_signal"][resolved])
+                if "clean_signal" in self._arrays
+                else None
+            ),
+            time=self.time if "time" in self._arrays else None,
+            positions=self.positions if "positions" in self._arrays else None,
             target=target,
             system=system,
             modal=modal,
@@ -343,24 +511,49 @@ class StructuralDataset:
 
     def sample_field(self, sample: StructuralSample, name: str) -> object:
         """Resolve an adapter field by public alias, target, or parameter name."""
-        aliases: dict[str, object] = {
-            "signal": sample.signal,
-            "clean_signal": sample.clean_signal,
-            "frequencies": sample.modal["frequencies_hz"],
-            "frequencies_hz": sample.modal["frequencies_hz"],
-            "mode_shapes": sample.modal["mode_shapes"],
-            "mass_matrix": sample.system["mass_matrix"],
-            "damping_matrix": sample.system["damping_matrix"],
-            "stiffness_matrix": sample.system["stiffness_matrix"],
-            "force": sample.load["force"],
-        }
-        if name in aliases:
-            return aliases[name]
-        if name in sample.target:
-            return sample.target[name]
-        if name in sample.metadata["parameters"]:  # type: ignore[operator]
-            return sample.metadata["parameters"][name]  # type: ignore[index]
+        index = sample.metadata.get("index")
+        if not isinstance(index, int):
+            raise TypeError("sample metadata does not contain a valid index")
+        return self._sample_field_at(index, name)
+
+    def _logical_path(self, name: str) -> str | None:
+        for key in ("target_keys", "parameter_keys"):
+            paths = self._metadata_paths(key)
+            if name in paths:
+                return paths[name]
+        return None
+
+    def _field_path(self, name: str, *, logical_first: bool = False) -> str:
+        logical_path = self._logical_path(name)
+        if logical_first and logical_path is not None:
+            return logical_path
+        path = _FIELD_ALIASES.get(name, name)
+        known_paths = _COORDINATE_PATHS | _PHYSICS_PATHS
+        if path in known_paths:
+            if path in self._arrays:
+                return path
+            if logical_path is not None:
+                return logical_path
+            raise KeyError(f"dataset field {path!r} was not recorded")
+        if logical_path is not None:
+            return logical_path
+        if path in self._arrays:
+            return path
         raise KeyError(f"unknown dataset field {name!r}")
+
+    def _sample_field_at(
+        self,
+        index: int,
+        name: str,
+        *,
+        logical_first: bool = False,
+    ) -> object:
+        """Materialize one requested adapter field without building a sample."""
+        resolved = self._resolve_index(index)
+        path = self._field_path(name, logical_first=logical_first)
+        if path in _COORDINATE_PATHS:
+            return np.asarray(self._arrays[path])
+        return _as_sample_value(self._arrays[path][resolved])
 
     def to_torch(
         self,
@@ -391,33 +584,30 @@ class StructuralDataset:
             raise ImportError(
                 "xarray is optional; install dynaresp with the 'analysis' extra"
             ) from error
-        data_vars: dict[str, tuple[tuple[str, ...], FloatArray]] = {
-            "signal": (
-                ("sample", "sensor", "time"),
-                np.asarray(self._arrays["signal"], dtype=np.float64),
-            ),
-            "clean_signal": (
-                ("sample", "sensor", "time"),
-                np.asarray(self._arrays["clean_signal"], dtype=np.float64),
-            ),
-            "frequencies_hz": (
+        data_vars: dict[str, tuple[tuple[str, ...], Array]] = {}
+        for name in ("signal", "clean_signal"):
+            if name in self._arrays:
+                data_vars[name] = (
+                    ("sample", "sensor", "time"),
+                    np.asarray(self._arrays[name]),
+                )
+        if "modal/frequencies_hz" in self._arrays:
+            data_vars["frequencies_hz"] = (
                 ("sample", "mode"),
-                np.asarray(self._arrays["modal/frequencies_hz"], dtype=np.float64),
-            ),
-        }
-        parameter_keys = self.metadata.get("parameter_keys", {})
-        if isinstance(parameter_keys, Mapping):
-            for name, path in parameter_keys.items():
-                values = np.asarray(self._arrays[str(path)], dtype=np.float64)
-                if values.ndim == 1:
-                    data_vars[str(name)] = (("sample",), values)
+                np.asarray(self._arrays["modal/frequencies_hz"]),
+            )
+        for name, path in self._metadata_paths("parameter_keys").items():
+            values = np.asarray(self._arrays[path])
+            if values.ndim == 1:
+                data_vars[name] = (("sample",), values)
+        coords: dict[str, Array] = {"sample": np.arange(len(self))}
+        if "time" in self._arrays:
+            coords["time"] = self.time
+        if "positions" in self._arrays:
+            coords["position"] = self.positions
         return xr.Dataset(
             data_vars=data_vars,
-            coords={
-                "time": self.time,
-                "position": self.positions,
-                "sample": np.arange(len(self)),
-            },
+            coords=coords,
             attrs={"dynaresp": self.metadata},
         )
 
@@ -429,21 +619,19 @@ class StructuralDataset:
             raise ImportError(
                 "pandas is optional; install dynaresp with the 'analysis' extra"
             ) from error
-        columns: dict[str, FloatArray] = {}
-        parameter_keys = self.metadata.get("parameter_keys", {})
-        if isinstance(parameter_keys, Mapping):
-            for name, path in parameter_keys.items():
-                values = np.asarray(self._arrays[str(path)], dtype=np.float64)
-                if values.ndim == 1:
-                    columns[str(name).replace(".", "_")] = values
-        frequencies = np.asarray(self._arrays["modal/frequencies_hz"], dtype=np.float64)
-        for mode in range(frequencies.shape[1]):
-            columns[f"f{mode + 1}_hz"] = frequencies[:, mode]
+        columns: dict[str, Array] = {}
+        for name, path in self._metadata_paths("parameter_keys").items():
+            values = np.asarray(self._arrays[path])
+            if values.ndim == 1:
+                columns[name.replace(".", "_")] = values
+        if "modal/frequencies_hz" in self._arrays:
+            frequencies = np.asarray(self._arrays["modal/frequencies_hz"])
+            for mode in range(frequencies.shape[1]):
+                columns[f"f{mode + 1}_hz"] = frequencies[:, mode]
         return pd.DataFrame(columns)
 
     def summary(self) -> str:
         """Return a compact human-readable dataset summary."""
-        signal_shape = self._arrays["signal"].shape
         variable_names = self.metadata.get("parameter_keys", {})
         variable_text = (
             ", ".join(variable_names) if isinstance(variable_names, Mapping) else ""
@@ -452,13 +640,25 @@ class StructuralDataset:
             "dynaresp StructuralDataset",
             f"Samples: {len(self):,}",
             f"System: {self.metadata.get('system_type', 'unknown')}",
-            f"Time samples: {self.time.size}",
-            f"Position samples: {self.positions.size}",
-            f"Sensors: {signal_shape[1]}",
-            f"Signal shape: {signal_shape[1:]}",
-            f"Recorded parameters: {variable_text or 'none'}",
-            f"Storage: {'Zarr (lazy)' if self._store is not None else 'memory'}",
         ]
+        if "time" in self._arrays:
+            lines.append(f"Time samples: {self._arrays['time'].shape[0]}")
+        if "positions" in self._arrays:
+            lines.append(f"Position samples: {self._arrays['positions'].shape[0]}")
+        if "signal" in self._arrays:
+            signal_shape = self._arrays["signal"].shape
+            lines.extend(
+                [
+                    f"Sensors: {signal_shape[1]}",
+                    f"Signal shape: {signal_shape[1:]}",
+                ]
+            )
+        lines.extend(
+            [
+                f"Recorded parameters: {variable_text or 'none'}",
+                f"Storage: {'Zarr (lazy)' if self._store is not None else 'memory'}",
+            ]
+        )
         return "\n".join(lines)
 
     @classmethod
@@ -467,8 +667,8 @@ class StructuralDataset:
         records: Iterable[Mapping[str, np.ndarray]],
         *,
         n_samples: int,
-        time: FloatArray,
-        positions: FloatArray,
+        time: Array | None = None,
+        positions: Array | None = None,
         metadata: Mapping[str, object],
         output: str | Path | None = None,
     ) -> StructuralDataset:
@@ -480,26 +680,57 @@ class StructuralDataset:
         one same-filesystem rename publishes it. Failures remove the temporary
         store, and an existing destination is never overwritten.
         """
+        if (
+            isinstance(n_samples, bool)
+            or not isinstance(n_samples, Integral)
+            or n_samples < 1
+        ):
+            raise ValueError("n_samples must be a positive integer")
+        sample_count = int(n_samples)
         iterator = iter(records)
         try:
             first = dict(next(iterator))
         except StopIteration as error:
             raise ValueError("records must contain at least one sample") from error
+        coordinate_arrays = {
+            name: np.asarray(value)
+            for name, value in (("time", time), ("positions", positions))
+            if value is not None
+        }
+        overlap = first.keys() & coordinate_arrays.keys()
+        if overlap:
+            raise ValueError(
+                f"sample records contain coordinate arrays: {sorted(overlap)}"
+            )
         if output is None:
-            collected = {name: [value] for name, value in first.items()}
-            for record in iterator:
+            collected = {name: [np.asarray(value)] for name, value in first.items()}
+            written = 1
+            for index, record in enumerate(iterator, start=1):
+                if index >= sample_count:
+                    raise ValueError("record count exceeds n_samples")
                 if set(record) != set(first):
                     raise ValueError("dataset records changed fields between samples")
                 for name, value in record.items():
-                    collected[name].append(value)
+                    sample = np.asarray(value)
+                    if sample.shape != collected[name][0].shape:
+                        raise ValueError(f"{name} changed shape between samples")
+                    if sample.dtype != collected[name][0].dtype:
+                        raise ValueError(f"{name} changed dtype between samples")
+                    collected[name].append(sample)
+                written += 1
+            if written != sample_count:
+                raise ValueError("record count does not match n_samples")
             arrays: dict[str, Array] = {
-                "time": np.asarray(time, dtype=np.float64),
-                "positions": np.asarray(positions, dtype=np.float64),
+                **coordinate_arrays,
                 **{name: np.stack(values) for name, values in collected.items()},
             }
-            if arrays["signal"].shape[0] != n_samples:
-                raise ValueError("record count does not match n_samples")
-            return cls(arrays, metadata)
+            stored_metadata = {
+                **metadata,
+                "schema_version": cls.schema_version,
+                "n_samples": sample_count,
+                "array_keys": list(arrays),
+            }
+            return cls(arrays, stored_metadata)
 
         destination = Path(output)
         if os.path.lexists(destination):
@@ -516,20 +747,15 @@ class StructuralDataset:
         try:
             zarr = _import_zarr()
             group = zarr.open_group(str(temporary), mode="w")
-            _zarr_create(group, "time", np.asarray(time, dtype=np.float64), None)
-            _zarr_create(
-                group,
-                "positions",
-                np.asarray(positions, dtype=np.float64),
-                None,
-            )
+            for name, value in coordinate_arrays.items():
+                _zarr_create(group, name, value, None)
             array_keys = list(first)
             for name, value in first.items():
-                _zarr_create(group, name, value, n_samples)
+                _zarr_create(group, name, value, sample_count)
                 _zarr_get(group, name)[0] = value
             written = 1
             for index, record in enumerate(iterator, start=1):
-                if index >= n_samples:
+                if index >= sample_count:
                     raise ValueError("record count exceeds n_samples")
                 if set(record) != set(first):
                     raise ValueError("dataset records changed fields between samples")
@@ -538,13 +764,17 @@ class StructuralDataset:
                     target = _zarr_get(group, name)
                     if target.shape[1:] != sample.shape:
                         raise ValueError(f"{name} changed shape between samples")
+                    if np.dtype(target.dtype) != sample.dtype:
+                        raise ValueError(f"{name} changed dtype between samples")
                     target[index] = sample
                 written += 1
-            if written != n_samples:
+            if written != sample_count:
                 raise ValueError("record count does not match n_samples")
             stored_metadata = {
                 **metadata,
-                "array_keys": ["time", "positions", *array_keys],
+                "schema_version": cls.schema_version,
+                "n_samples": sample_count,
+                "array_keys": [*coordinate_arrays, *array_keys],
             }
             group.attrs["metadata_json"] = json.dumps(stored_metadata, sort_keys=True)
             cls.open(temporary)
@@ -561,10 +791,10 @@ class StructuralDataset:
 
     @classmethod
     def open(cls, path: str | Path) -> Self:
-        """Open and validate a schema-v3 Zarr store without loading samples.
+        """Open and validate a schema-v4 Zarr store without loading samples.
 
-        Array locations, including target locations used by older schema-v3
-        writers, come from the stored metadata rather than naming assumptions.
+        Selected array locations come from stored metadata rather than naming
+        assumptions, so opening a compact store does not materialize its samples.
         """
         zarr = _import_zarr()
         group = zarr.open_group(str(Path(path)), mode="r")
@@ -586,7 +816,14 @@ class StructuralDataset:
             keys
         ):
             raise TypeError("dataset array_keys metadata is invalid")
-        arrays = {str(name): _zarr_get(group, str(name)) for name in keys}
+        arrays: dict[str, Array] = {}
+        for name in keys:
+            try:
+                arrays[name] = _zarr_get(group, name)
+            except KeyError as error:
+                raise ValueError(
+                    f"dataset array_keys references missing array {name!r}"
+                ) from error
         return cls(arrays, metadata, store=group)
 
 

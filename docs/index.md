@@ -2,7 +2,7 @@
 
 <p class="lead">
 Reproducible structural-dynamics simulation and synthetic dataset generation,
-with the complete physical state preserved alongside every measured signal.
+with explicit control over which measurements and physical truth are retained.
 </p>
 
 <div class="doc-meta">
@@ -111,16 +111,16 @@ supplied axes; the solver projects it into generalized coordinates.
 
 ## Design commitments
 
-- **Physics stays inspectable.** Matrices, modal properties, state histories,
-  applied forces, and clean signals remain available.
+- **Physics stays inspectable.** Simulations expose matrices, modes, state
+  histories, forces, and clean signals; datasets retain the selected parts.
 - **Components stay composable.** Systems, loads, sensors, and measurement
   effects have separate responsibilities.
 - **Randomness stays reproducible.** Dataset samples derive their random state
   from the dataset seed and sample index, independent of worker count.
 - **Variability stays controllable.** Exact cases and parameter grids support
   designed experiments without imposing a probability distribution.
-- **Storage stays scalable.** Zarr output is written incrementally instead of
-  accumulating the complete dataset in memory.
+- **Storage stays scalable.** Selected arrays are written incrementally to Zarr
+  instead of accumulating the dataset in memory.
 
 !!! note "Physical scope"
     DynaResp currently models linear time-invariant dynamics. Beam models use

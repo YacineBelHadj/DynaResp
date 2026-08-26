@@ -23,6 +23,17 @@ def test_axes_are_validated_copies() -> None:
     np.testing.assert_array_equal(validated_positions, [0.0, 1.0])
 
 
+def test_float32_time_axis_tolerates_storage_quantization() -> None:
+    source = np.arange(5_000, dtype=np.float64) / 200.0
+    stored = source.astype(np.float32)
+
+    np.testing.assert_allclose(validate_time(stored), source, atol=2.0e-6)
+
+    stored[2_500] += np.float32(0.001)
+    with pytest.raises(ValueError, match="equally spaced"):
+        validate_time(stored)
+
+
 @pytest.mark.parametrize(
     "validator, values",
     [

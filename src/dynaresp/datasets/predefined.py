@@ -10,10 +10,30 @@ import numpy as np
 from dynaresp.loads import WhiteNoise
 from dynaresp.sensors import Accelerometer, GaussianNoise
 from dynaresp.systems import Beam
-from dynaresp.types import FloatArray
+from dynaresp.types import CaseValue
 
 from .core import StructuralDataset
-from .generation import generate_dataset
+from .generation import Record, generate_dataset
+
+_COMPLETE_RECORD = (
+    Record.signal,
+    Record.clean_signal,
+    Record.response.displacement,
+    Record.response.velocity,
+    Record.response.acceleration,
+    Record.system_parameter.mass_matrix,
+    Record.system_parameter.damping_matrix,
+    Record.system_parameter.stiffness_matrix,
+    Record.modal_parameter.frequencies_hz,
+    Record.modal_parameter.mode_shapes,
+    Record.load.force,
+    Record.load.values,
+    Record.metadata.seed,
+    Record.case_parameter,
+    Record.time,
+    Record.positions,
+    Record.metadata.generation,
+)
 
 
 def BeamDamage(
@@ -58,7 +78,7 @@ def BeamDamage(
             "young_modulus": float(rng.uniform(190.0e9, 220.0e9)),
         }
 
-    def build_beam(case: Mapping[str, int | float | FloatArray]) -> Beam:
+    def build_beam(case: Mapping[str, CaseValue]) -> Beam:
         damaged_element = int(case["damaged_element"])
         reduction = float(case["stiffness_reduction"])
         return Beam(
@@ -72,7 +92,7 @@ def BeamDamage(
             stiffness_reductions={damaged_element: reduction},
         )
 
-    def build_load(_case: Mapping[str, int | float | FloatArray]) -> WhiteNoise:
+    def build_load(_case: Mapping[str, CaseValue]) -> WhiteNoise:
         return WhiteNoise(position=4.5, rms=100.0)
 
     return generate_dataset(
@@ -89,6 +109,7 @@ def BeamDamage(
         ],
         time=np.arange(1000, dtype=np.float64) / 200.0,
         positions=np.linspace(0.0, 5.0, 101),
+        record=_COMPLETE_RECORD,
         output=output,
         seed=seed,
         workers=workers,
