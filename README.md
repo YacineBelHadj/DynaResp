@@ -174,6 +174,7 @@ dataset = dr.generate_dataset(
     output="data/shear-building.zarr",
     seed=42,
     workers=4,
+    progress=True,
 )
 ```
 

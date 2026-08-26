@@ -14,6 +14,7 @@ from typing import Any, ClassVar, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, DTypeLike
+from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from dynaresp.axes import validate_positions, validate_time
 from dynaresp.loads import Load
@@ -477,31 +478,40 @@ def _dataset_from_samples(
     seed: int,
     controlled: bool,
     output: str | Path | None,
+    progress: bool,
 ) -> StructuralDataset:
     """Consume the shared sample pipeline into one dataset sink."""
-    first = next(samples)
-    return StructuralDataset.from_records(
-        _records(first, samples),
-        n_samples=n_samples,
-        time=(
-            _storage_array(plan.time, plan.storage_dtype)
-            if "time" in plan.record
-            else None
-        ),
-        positions=(
-            _storage_array(plan.positions, plan.storage_dtype)
-            if "positions" in plan.record
-            else None
-        ),
-        metadata=_metadata(
-            plan,
-            first,
+    with tqdm(
+        samples,
+        total=n_samples,
+        desc="Generating dataset",
+        unit="sample",
+        disable=not progress,
+    ) as progress_bar:
+        tracked_samples = iter(progress_bar)
+        first = next(tracked_samples)
+        return StructuralDataset.from_records(
+            _records(first, tracked_samples),
             n_samples=n_samples,
-            seed=seed,
-            controlled=controlled,
-        ),
-        output=output,
-    )
+            time=(
+                _storage_array(plan.time, plan.storage_dtype)
+                if "time" in plan.record
+                else None
+            ),
+            positions=(
+                _storage_array(plan.positions, plan.storage_dtype)
+                if "positions" in plan.record
+                else None
+            ),
+            metadata=_metadata(
+                plan,
+                first,
+                n_samples=n_samples,
+                seed=seed,
+                controlled=controlled,
+            ),
+            output=output,
+        )
 
 
 def generate_dataset(
@@ -520,6 +530,7 @@ def generate_dataset(
     output: str | Path | None = None,
     seed: int | None = None,
     workers: int = 1,
+    progress: bool = False,
 ) -> StructuralDataset:
     """Generate structural realizations from user-controlled builder strategies.
 
@@ -562,6 +573,7 @@ def generate_dataset(
             A random root seed is created when omitted.
         workers: Number of builder and simulation threads. This changes throughput,
             not sample values or ordering.
+        progress: Display an opt-in ``tqdm`` progress bar as samples are stored.
 
     Returns:
         An in-memory or lazily Zarr-backed structural dataset.
@@ -602,6 +614,8 @@ def generate_dataset(
     if isinstance(workers, bool) or not isinstance(workers, Integral) or workers < 1:
         raise ValueError("workers must be a positive integer")
     worker_count = int(workers)
+    if not isinstance(progress, bool):
+        raise TypeError("progress must be a boolean")
     if seed is not None and (
         isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0
     ):
@@ -635,6 +649,7 @@ def generate_dataset(
             seed=base_seed,
             controlled=fixed_cases is not None,
             output=output,
+            progress=progress,
         )
 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
@@ -651,4 +666,5 @@ def generate_dataset(
             seed=base_seed,
             controlled=fixed_cases is not None,
             output=output,
+            progress=progress,
         )

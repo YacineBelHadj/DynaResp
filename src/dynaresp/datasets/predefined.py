@@ -44,6 +44,7 @@ def BeamDamage(
     generate: bool = False,
     n_samples: int | None = None,
     workers: int = 1,
+    progress: bool = False,
 ) -> StructuralDataset:
     """Open or reproducibly generate the finite-element beam-damage benchmark.
 
@@ -53,6 +54,7 @@ def BeamDamage(
     otherwise, ``generate=True`` is required before the transactional Zarr
     writer creates it. ``n_samples`` overrides the standard 10,000/2,000 split
     sizes.
+    Set ``progress=True`` to display completed samples while generating.
     """
     if version != "1.0":
         raise ValueError("BeamDamage currently provides version '1.0'")
@@ -113,4 +115,5 @@ def BeamDamage(
         output=output,
         seed=seed,
         workers=workers,
+        progress=progress,
     )

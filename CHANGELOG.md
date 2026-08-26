@@ -4,6 +4,12 @@ All notable changes to DynaResp are documented in this file.
 
 ## Unreleased
 
+## 0.5.1 - 2026-08-26
+
+### Added
+
+- Opt-in `tqdm` progress reporting for serial and parallel dataset generation.
+
 ## 0.5.0 - 2026-08-26
 
 ### Added

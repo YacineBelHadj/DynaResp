@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import pickle
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 import pytest
@@ -83,6 +83,7 @@ def make_dataset(
     output: Path | None = None,
     record: Sequence[Any] = COMPLETE_RECORD,
     storage_dtype: DTypeLike = np.float64,
+    progress: bool = False,
 ) -> StructuralDataset:
     return generate_dataset(
         n_samples=n_samples,
@@ -102,6 +103,7 @@ def make_dataset(
         output=output,
         seed=seed,
         workers=workers,
+        progress=progress,
     )
 
 
@@ -304,6 +306,52 @@ def test_case_builder_generation_is_seed_and_worker_independent() -> None:
             record=COMPLETE_RECORD,
             seed=123,
         )
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_generation_reports_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    workers: int,
+) -> None:
+    observed: dict[str, object] = {"completed": 0}
+
+    class FakeTqdm:
+        def __init__(
+            self,
+            samples: Iterator[object],
+            *,
+            total: int,
+            desc: str,
+            unit: str,
+            disable: bool,
+        ) -> None:
+            self.samples = samples
+            observed.update(total=total, desc=desc, unit=unit, disable=disable)
+
+        def __iter__(self) -> Iterator[object]:
+            for sample in self.samples:
+                yield sample
+                observed["completed"] = int(observed["completed"]) + 1
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_error: object) -> None:
+            observed["closed"] = True
+
+    monkeypatch.setattr(generation_module, "tqdm", FakeTqdm)
+
+    dataset = make_dataset(n_samples=3, seed=123, workers=workers, progress=True)
+
+    assert len(dataset) == 3
+    assert observed == {
+        "completed": 3,
+        "total": 3,
+        "desc": "Generating dataset",
+        "unit": "sample",
+        "disable": False,
+        "closed": True,
+    }
 
 
 def test_zarr_generation_is_incremental_lazy_and_reopenable(tmp_path: Path) -> None:
@@ -691,6 +739,11 @@ def test_explicit_cases_validate_shape_and_count() -> None:
 def test_generation_validates_inputs(operation: object) -> None:
     with pytest.raises((TypeError, ValueError)):
         operation()  # type: ignore[operator]
+
+
+def test_generation_requires_boolean_progress() -> None:
+    with pytest.raises(TypeError, match="progress"):
+        make_dataset(n_samples=1, progress=1)  # type: ignore[arg-type]
 
 
 def test_predefined_beam_damage_validates_split_version_and_generation(

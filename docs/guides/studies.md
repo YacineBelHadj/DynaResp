@@ -74,6 +74,7 @@ dataset = dr.generate_dataset(
     storage_dtype=np.float32,
     seed=42,
     workers=4,
+    progress=True,
 )
 ```
 
@@ -81,6 +82,9 @@ dataset = dr.generate_dataset(
 `Load`. Sensors are supplied directly; case generation, stochastic loads, and
 effects use a reproducible per-sample generator derived from the dataset
 `seed`.
+
+Set `progress=True` to display completed samples with `tqdm`; it works with
+both serial and parallel generation.
 
 ## Select recorded fields
 
