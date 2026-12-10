@@ -20,3 +20,7 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest --cov=dynaresp
+      - name: Test PyTorch DataLoader with Zarr workers
+        run: |
+          uv pip install --index-url https://download.pytorch.org/whl/cpu torch
+          .venv/bin/pytest tests/unit/datasets/test_cached_batches.py -k pytorch_dataloader

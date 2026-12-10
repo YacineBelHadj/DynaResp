@@ -120,6 +120,11 @@ and assembled from bending elements.
 
 ## Generate a dataset
 
+To define a sampled structural model and a force matrix together, pass
+`make_case(trial)` to `generate_dataset`. See the
+[Optuna example](https://yacinebelhadj.github.io/DynaResp/guides/studies/#define-a-system-and-force-together-with-optuna)
+for a two-mass system with temperature-dependent stiffness and excitation.
+
 ```python
 import numpy as np
 
@@ -172,6 +177,7 @@ dataset = dr.generate_dataset(
     ],
     storage_dtype=np.float32,
     output="data/shear-building.zarr",
+    cache_key="shear-building-v1",
     seed=42,
     workers=4,
     progress=True,
@@ -269,19 +275,30 @@ damaged = dr.Beam(
 
 ## Machine-learning views
 
-```python
-torch_dataset = dataset.to_torch(
-    inputs="signal",
-    targets="damping_ratio",
-    extras=["frequencies"],
-)
+Run the generation call again with the same output path and cache key to
+reuse its completed dataset. Change the key and output path when you modify
+the builders or any external data they read. A training script can also open
+the store directly and iterate over PyTorch batches.
 
+```python
+from torch.utils.data import DataLoader
+
+dataset = dr.StructuralDataset.open("data/shear-building.zarr")
+loader = DataLoader(
+    dataset.to_torch(targets="damping_ratio"), batch_size=32, shuffle=True
+)
+for signal, damping_ratio in loader:
+    # signal.shape is (batch, sensor, time)
+    pass
+```
+
+The loader reads the selected fields for each batch from disk. For full-array
+analysis you can also use the xarray and pandas adapters.
+
+```python
 xarray_dataset = dataset.to_xarray()
 properties = dataset.properties()
 ```
-
-The views remain sample-indexed; the PyTorch adapter does not load the complete
-Zarr dataset into memory.
 
 ## Documentation and notebook
 

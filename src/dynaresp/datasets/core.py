@@ -109,26 +109,41 @@ class TorchStructuralDataset:
         return len(self.source)
 
     def __getitem__(self, index: int) -> object:
+        return self.__getitems__([index])[0]
+
+    def __getitems__(self, indices: Sequence[int]) -> list[object]:
+        """Read a DataLoader batch in sampler order, grouping reads by field."""
         import torch
 
-        def tensor(name: str, *, logical_first: bool = False) -> object:
-            values = np.asarray(
-                self.source._sample_field_at(
-                    index,
-                    name,
-                    logical_first=logical_first,
-                )
-            )
-            return torch.as_tensor(values, dtype=torch.float32)
+        rows = [self.source._resolve_index(index) for index in indices]
+        if not rows:
+            return []
+        contiguous = rows == list(range(rows[0], rows[0] + len(rows)))
 
+        def column(name: str, *, logical_first: bool = False) -> Sequence[Any]:
+            path = self.source._field_path(name, logical_first=logical_first)
+            array = self.source._array(path)
+            if path in _COORDINATE_PATHS:
+                shared = torch.as_tensor(np.asarray(array), dtype=torch.float32)
+                return [shared] * len(rows)
+            if contiguous:
+                values = array[rows[0] : rows[-1] + 1]
+            elif self.source._store is not None:
+                values = array.oindex[rows]
+            else:
+                values = array[rows]
+            return list(torch.as_tensor(np.asarray(values), dtype=torch.float32))
+
+        inputs = column(self.inputs)
+        targets = column(self.targets, logical_first=True)
         if not self.extras:
-            return tensor(self.inputs), tensor(self.targets, logical_first=True)
-        result = {
-            "signal": tensor(self.inputs),
-            "target": tensor(self.targets, logical_first=True),
-        }
-        result.update({name: tensor(name) for name in self.extras})
-        return result
+            return list(zip(inputs, targets, strict=True))
+        fields = {"signal": inputs, "target": targets}
+        fields.update({name: column(name) for name in self.extras})
+        return [
+            {name: values[i] for name, values in fields.items()}
+            for i in range(len(rows))
+        ]
 
 
 class StructuralDataset:
@@ -561,12 +576,13 @@ class StructuralDataset:
         inputs: str = "signal",
         targets: str,
         extras: Sequence[str] = (),
-    ) -> object:
+    ) -> TorchStructuralDataset:
         """Return a lazy, pickleable PyTorch-compatible view.
 
         ``inputs``, ``targets``, and ``extras`` use the same names accepted by
         :meth:`sample_field`. Values are converted to ``torch.float32`` only
-        when an item is requested, so a Zarr-backed source remains lazy.
+        when requested. A PyTorch DataLoader groups reads by batch and field
+        on a Zarr-backed source, including shuffled and partial batches.
         """
         try:
             __import__("torch")

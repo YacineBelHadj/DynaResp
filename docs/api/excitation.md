@@ -34,7 +34,9 @@ function, and moving loads.
 
 ::: dynaresp.loads.TimeSeries
 
-## Custom force functions
+## Custom force matrices and functions
+
+::: dynaresp.loads.MatrixLoad
 
 ::: dynaresp.loads.ForceFunction
 

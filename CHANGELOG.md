@@ -4,6 +4,16 @@ All notable changes to DynaResp are documented in this file.
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-10
+
+### Added
+
+- Define structure and excitation in one native Optuna trial with `make_case`.
+- Supply a force matrix indexed by position and time for MDOF and beam models.
+- Reuse a completed Zarr dataset with `output` and `cache_key`.
+- Read selected Zarr fields in batches through PyTorch's standard `DataLoader`,
+  including shuffled indices and multi-worker loading.
+
 ## 0.5.1 - 2026-08-26
 
 ### Added

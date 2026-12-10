@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from itertools import chain, product
 from numbers import Integral
@@ -13,6 +17,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 
 import numpy as np
+from filelock import FileLock
 from numpy.typing import ArrayLike, DTypeLike
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
@@ -23,6 +28,7 @@ from dynaresp.simulation import SimulationResult, SimulationSpec, run_simulation
 from dynaresp.systems import StructuralSystem
 from dynaresp.types import CaseValue, FloatArray
 
+from ._trials import PreparedTrial, TrialBuilder, TrialCases
 from .core import StructuralDataset
 
 
@@ -182,6 +188,26 @@ def _callable_name(function: Callable[..., object]) -> str:
     return f"{module}.{name}"
 
 
+def _cache_fingerprint(
+    time: FloatArray,
+    positions: FloatArray,
+    cases: tuple[_Case, ...] | None,
+    **settings: object,
+) -> str:
+    def array_signature(value: ArrayLike) -> tuple[str, tuple[int, ...], str]:
+        array = np.asarray(value)
+        digest = hashlib.sha256(np.ascontiguousarray(array).view(np.uint8)).hexdigest()
+        return array.dtype.str, array.shape, digest
+
+    settings.update(time=array_signature(time), positions=array_signature(positions))
+    digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
+    if cases is not None:
+        for case in cases:
+            row = {name: array_signature(value) for name, value in case.items()}
+            digest.update(json.dumps(row, sort_keys=True).encode())
+    return digest.hexdigest()
+
+
 def _fixed_parameters(
     values: Mapping[str, ArrayLike],
 ) -> _Case:
@@ -258,8 +284,8 @@ def _cases(
 class _GenerationPlan:
     """Immutable inputs and deterministic scheduling for a dataset run."""
 
-    system_builder: Callable[[_Case], StructuralSystem]
-    load_builder: Callable[[_Case], Load]
+    system_builder: Callable[[_Case], StructuralSystem] | None
+    load_builder: Callable[[_Case], Load] | None
     case_builder: Callable[[np.random.Generator], Mapping[str, ArrayLike]] | None
     sensors: tuple[Sensor, ...]
     time: FloatArray
@@ -267,6 +293,8 @@ class _GenerationPlan:
     cases: tuple[_Case, ...] | None
     record: tuple[str, ...]
     storage_dtype: np.dtype[Any]
+    trials: TrialCases | None
+    cache_fingerprint: str | None
 
     @staticmethod
     def sample_seed(base_seed: int, index: int) -> int:
@@ -277,37 +305,48 @@ class _GenerationPlan:
         )
         return int(state[0])
 
-    def create_sample(self, base_seed: int, index: int) -> _SampleContext:
+    def sample_job(self, base_seed: int, index: int) -> Callable[[], _SampleContext]:
+        # Draw trials in sample order before dispatching simulations to workers.
+        prepared = self.trials.prepare(index) if self.trials is not None else None
+        return partial(self.create_sample, base_seed, index, prepared)
+
+    def build_from_parameters(
+        self, index: int, rng: np.random.Generator
+    ) -> tuple[StructuralSystem, Load, _Case]:
+        raw_case: Mapping[str, ArrayLike] = {}
+        if self.cases is not None:
+            raw_case = self.cases[index]
+        elif self.case_builder is not None:
+            raw_case = self.case_builder(rng)
+            if not isinstance(raw_case, Mapping):
+                raise TypeError("case_builder must return a parameter mapping")
+        parameters = _fixed_parameters(raw_case)
+        assert self.system_builder is not None and self.load_builder is not None
+        system = self.system_builder(parameters)
+        if not isinstance(system, StructuralSystem):
+            raise TypeError("system_builder must return a StructuralSystem")
+        load = self.load_builder(parameters)
+        if not isinstance(load, Load):
+            raise TypeError("load_builder must return a Load")
+        # Builders can deliberately augment the same case before recording.
+        return system, load, _fixed_parameters(parameters)
+
+    def create_sample(
+        self, base_seed: int, index: int, prepared: PreparedTrial | None
+    ) -> _SampleContext:
         """Build one sample by augmenting a plain context dictionary."""
         sample_seed = self.sample_seed(base_seed, index)
         rng = np.random.default_rng(sample_seed)
         context: _SampleContext = {"seed": sample_seed}
         try:
-            raw_case: Mapping[str, ArrayLike]
-            if self.cases is not None:
-                raw_case = self.cases[index]
-            elif self.case_builder is not None:
-                raw_case = self.case_builder(rng)
-                if not isinstance(raw_case, Mapping):
-                    raise TypeError("case_builder must return a parameter mapping")
+            if prepared is None:
+                system, load, parameters = self.build_from_parameters(index, rng)
             else:
-                raw_case = {}
-            parameters = _fixed_parameters(raw_case)
-            context["parameters"] = parameters
-
-            system = self.system_builder(parameters)
-            if not isinstance(system, StructuralSystem):
-                raise TypeError("system_builder must return a StructuralSystem")
+                system, load = prepared.system, prepared.load
+                parameters = _fixed_parameters(prepared.parameters)
+                context["categories"] = prepared.categories
             context["system"] = system
-
-            load = self.load_builder(parameters)
-            if not isinstance(load, Load):
-                raise TypeError("load_builder must return a Load")
             context["load"] = load
-
-            # Builders receive an ordinary dictionary. Revalidate it at the
-            # user-code boundary in case one deliberately augmented the case.
-            parameters = _fixed_parameters(parameters)
             context["parameters"] = parameters
 
             result = run_simulation(
@@ -368,14 +407,12 @@ class _GenerationPlan:
         pending: deque[Future[_SampleContext]] = deque()
         next_submit = 0
         while next_submit < buffer_size:
-            pending.append(executor.submit(self.create_sample, base_seed, next_submit))
+            pending.append(executor.submit(self.sample_job(base_seed, next_submit)))
             next_submit += 1
         while pending:
             yield pending.popleft().result()
             if next_submit < n_samples:
-                pending.append(
-                    executor.submit(self.create_sample, base_seed, next_submit)
-                )
+                pending.append(executor.submit(self.sample_job(base_seed, next_submit)))
                 next_submit += 1
 
 
@@ -397,18 +434,22 @@ def _metadata(
         raise ValueError("parameter names must contain a letter or number")
     if len(set(safe_names)) != len(safe_names):
         raise ValueError("parameter names collide after storage-name normalization")
-    system_builder = _callable_name(plan.system_builder)
-    load_builder = _callable_name(plan.load_builder)
-    generation = {
-        "system_builder": system_builder,
-        "load_builder": load_builder,
-        **(
-            {"case_builder": _callable_name(plan.case_builder)}
-            if plan.case_builder is not None
-            else {}
-        ),
+    generation: dict[str, object] = {
         "sensors": [sensor.to_config() for sensor in plan.sensors],
     }
+    if plan.trials is not None:
+        system_builder = load_builder = _callable_name(plan.trials.builder)
+        generation["make_case"] = system_builder
+        mode = "optuna"
+    else:
+        assert plan.system_builder is not None and plan.load_builder is not None
+        system_builder = _callable_name(plan.system_builder)
+        load_builder = _callable_name(plan.load_builder)
+        generation.update(system_builder=system_builder, load_builder=load_builder)
+        mode = "cases" if controlled else "constant"
+        if plan.case_builder is not None:
+            generation["case_builder"] = _callable_name(plan.case_builder)
+            mode = "random"
     parameter_keys = (
         {
             name: f"parameters/{safe_name}"
@@ -425,6 +466,10 @@ def _metadata(
         "parameter_keys": parameter_keys,
         "target_keys": parameter_keys.copy(),
     }
+    if first.get("categories"):
+        structural_metadata["categorical_choices"] = first["categories"]
+    if plan.cache_fingerprint is not None:
+        structural_metadata["cache_fingerprint"] = plan.cache_fingerprint
     if "metadata" not in plan.record:
         return structural_metadata
     return {
@@ -443,13 +488,7 @@ def _metadata(
         "sensors": generation["sensors"],
         "generation": generation,
         "variability": {
-            "mode": (
-                "cases"
-                if controlled
-                else "random"
-                if plan.case_builder is not None
-                else "constant"
-            ),
+            "mode": mode,
             **({"case_count": n_samples} if controlled else {}),
         },
     }
@@ -517,8 +556,9 @@ def _dataset_from_samples(
 def generate_dataset(
     *,
     n_samples: int | None = None,
-    system_builder: Callable[[dict[str, CaseValue]], StructuralSystem],
-    load_builder: Callable[[dict[str, CaseValue]], Load],
+    make_case: TrialBuilder | None = None,
+    system_builder: Callable[[dict[str, CaseValue]], StructuralSystem] | None = None,
+    load_builder: Callable[[dict[str, CaseValue]], Load] | None = None,
     sensors: Sequence[Sensor],
     cases: Iterable[Mapping[str, ArrayLike]] | None = None,
     case_builder: Callable[[np.random.Generator], Mapping[str, ArrayLike]]
@@ -528,6 +568,7 @@ def generate_dataset(
     record: Sequence[Record],
     storage_dtype: DTypeLike = np.float64,
     output: str | Path | None = None,
+    cache_key: str | None = None,
     seed: int | None = None,
     workers: int = 1,
     progress: bool = False,
@@ -546,6 +587,10 @@ def generate_dataset(
     mapping. The two inputs are mutually exclusive. With neither, ``n_samples``
     repeats constant builders with an empty mapping.
 
+    Alternatively, supply ``make_case(trial)`` and ``n_samples``. A seeded
+    Optuna random sampler supplies trials in sample order. The function returns
+    the system and its excitation together before simulation is dispatched.
+
     Sample seeds are derived only from ``seed`` and sample index. Consequently,
     case generation, stochastic loads, and sensor effects produce the same
     ordered dataset regardless of ``workers``. If ``output`` is provided,
@@ -555,6 +600,10 @@ def generate_dataset(
     Args:
         n_samples: Number of realizations. Required without ``cases`` and inferred
             from them when omitted.
+        make_case: Optional function receiving a native Optuna trial and returning
+            a (system, load) pair. The load may also be a matrix with shape
+            (positions, time). Requires the optuna extra and replaces the separate
+            builders. Suggest the same names per trial when recording parameters.
         system_builder: Function receiving the sample case and returning a system.
         load_builder: Function receiving the same case and returning a load.
         sensors: Fixed sensor layout applied to every realization.
@@ -569,6 +618,10 @@ def generate_dataset(
             values use int64 storage, while sample seeds remain uint64.
         output: New Zarr path for transactional, incremental storage. Existing
             destinations are not overwritten.
+        cache_key: Version of your builders and their external inputs. With
+            an output path, matching calls reopen the completed store. Changes
+            to axes, cases, seed, sensors, fields, dtype, or package version
+            are detected automatically. Use a new path for a different dataset.
         seed: Root seed for the case builder, load generation, and sensor effects.
             A random root seed is created when omitted.
         workers: Number of builder and simulation threads. This changes throughput,
@@ -583,10 +636,17 @@ def generate_dataset(
         ValueError: If cases, sample shapes, or parameter names are inconsistent.
         FileExistsError: If ``output`` already exists.
     """
-    if not callable(system_builder):
-        raise TypeError("system_builder must be callable")
-    if not callable(load_builder):
-        raise TypeError("load_builder must be callable")
+    if make_case is None:
+        if not callable(system_builder):
+            raise TypeError("system_builder must be callable")
+        if not callable(load_builder):
+            raise TypeError("load_builder must be callable")
+    elif not callable(make_case):
+        raise TypeError("make_case must be callable")
+    elif any(
+        x is not None for x in (cases, case_builder, system_builder, load_builder)
+    ):
+        raise ValueError("make_case cannot be combined with cases or separate builders")
     if case_builder is not None and not callable(case_builder):
         raise TypeError("case_builder must be callable")
     if cases is not None and case_builder is not None:
@@ -620,34 +680,85 @@ def generate_dataset(
         isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0
     ):
         raise ValueError("seed must be a non-negative integer")
-    base_seed = (
-        int(np.random.SeedSequence().generate_state(1, dtype=np.uint64)[0])
-        if seed is None
-        else int(seed)
-    )
-
-    plan = _GenerationPlan(
-        system_builder,
-        load_builder,
-        case_builder,
-        sensor_items,
-        validate_time(time),
-        validate_positions(positions),
-        fixed_cases,
-        selected_paths,
-        selected_dtype,
-    )
-
-    if worker_count == 1:
-        samples = (
-            plan.create_sample(base_seed, index) for index in range(sample_count)
+    time_axis, space_axis = validate_time(time), validate_positions(positions)
+    with ExitStack() as resources:
+        fingerprint = None
+        if cache_key is not None:
+            if (
+                not isinstance(cache_key, str)
+                or not cache_key.strip()
+                or output is None
+            ):
+                raise ValueError(
+                    "cache_key requires a non-empty string and an output path"
+                )
+            fingerprint = _cache_fingerprint(
+                time_axis,
+                space_axis,
+                fixed_cases,
+                key=cache_key,
+                version=_package_version(),
+                samples=sample_count,
+                seed=None if seed is None else int(seed),
+                sensors=[sensor.to_config() for sensor in sensor_items],
+                fields=selected_paths,
+                dtype=selected_dtype.name,
+                exact_cases=fixed_cases is not None,
+                builders=[
+                    _callable_name(fn) if fn is not None else None
+                    for fn in (make_case, case_builder, system_builder, load_builder)
+                ],
+            )
+            path = Path(output)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            resources.enter_context(FileLock(path.with_name(path.name + ".lock")))
+            if path.exists():
+                cached = StructuralDataset.open(path)
+                if cached.metadata.get("cache_fingerprint") != fingerprint:
+                    raise ValueError(
+                        "cache mismatch: use another output path or open the existing dataset directly"
+                    )
+                return cached
+        base_seed = (
+            int(np.random.SeedSequence().generate_state(1, dtype=np.uint64)[0])
+            if seed is None
+            else int(seed)
         )
+        plan = _GenerationPlan(
+            system_builder,
+            load_builder,
+            case_builder,
+            sensor_items,
+            time_axis,
+            space_axis,
+            fixed_cases,
+            selected_paths,
+            selected_dtype,
+            TrialCases(make_case, base_seed, "parameters" in selected_paths)
+            if make_case is not None
+            else None,
+            fingerprint,
+        )
+        return _run_plan(plan, base_seed, sample_count, worker_count, output, progress)
+
+
+def _run_plan(
+    plan: _GenerationPlan,
+    base_seed: int,
+    sample_count: int,
+    worker_count: int,
+    output: str | Path | None,
+    progress: bool,
+) -> StructuralDataset:
+    samples: Iterator[_SampleContext]
+    if worker_count == 1:
+        samples = (plan.sample_job(base_seed, index)() for index in range(sample_count))
         return _dataset_from_samples(
             plan,
             samples,
             n_samples=sample_count,
             seed=base_seed,
-            controlled=fixed_cases is not None,
+            controlled=plan.cases is not None,
             output=output,
             progress=progress,
         )
@@ -664,7 +775,7 @@ def generate_dataset(
             samples,
             n_samples=sample_count,
             seed=base_seed,
-            controlled=fixed_cases is not None,
+            controlled=plan.cases is not None,
             output=output,
             progress=progress,
         )

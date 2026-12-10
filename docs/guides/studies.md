@@ -6,6 +6,62 @@ mapping per realization; DynaResp runs the complete simulation and records only
 the result fields and case values you select.
 </p>
 
+## Define a system and force together with Optuna
+
+Install the optional dependency with `pip install "dynaresp[optuna]"`.
+Pass one function to `make_case` to sample conditions and return
+both the structural model and its excitation. This example applies a harmonic
+force to the second mass. Its amplitude and the spring stiffness both depend
+on the sampled temperature. The two coefficients illustrate a user-defined law.
+
+```python
+import numpy as np
+import dynaresp as dr
+
+time = np.arange(500) / 100.0  # seconds
+positions = np.array([0, 1])  # MDOF indices
+
+
+def make_case(trial):
+    temperature = trial.suggest_float("temperature_C", 0.0, 40.0)
+    frequency = trial.suggest_float("frequency_Hz", 1.0, 5.0)
+    delta = temperature - 20.0
+    stiffness = 3000.0 * (1.0 - 0.002 * delta)
+    system = dr.ShearBuilding([2.0, 1.0], [stiffness, 2000.0], damping_ratio=0.02)
+    force = np.zeros((positions.size, time.size))
+    force[1] = (10.0 + 0.1 * delta) * np.sin(2 * np.pi * frequency * time)
+    return system, force
+
+
+dataset = dr.generate_dataset(
+    make_case=make_case,
+    n_samples=10,
+    time=time,
+    positions=positions,
+    sensors=[dr.sensors.Accelerometer(position=1)],
+    record=[
+        dr.Record.signal,
+        dr.Record.case_parameter,
+        dr.Record.load.values,
+        dr.Record.time,
+        dr.Record.positions,
+    ],
+    seed=42,
+)
+```
+
+For a beam, return a `dr.Beam` and use physical positions along the span.
+Each matrix row is a load at one reporting position and each column is a
+timestamp. You can also return a DynaResp `Load` to use an exact moving
+point force. Set `output="data/run.zarr"` to stream simulations to disk.
+
+DynaResp calls the function with a native Optuna trial in sample order using
+a seeded random sampler. Workers can simulate the resulting cases in parallel.
+The Optuna study keeps the sampled trial history in memory. When recording case
+parameters, suggest the same names in every trial. Numeric choices keep their
+values. Choices containing strings, booleans, or `None` are stored as integer
+indices into `dataset.metadata["categorical_choices"][name]`.
+
 ## Define cases and builders
 
 System and load builders receive an ordinary mapping and decide what to
@@ -291,6 +347,45 @@ sample = dataset[500]
 ```
 
 ## Inspect and export
+
+### Reuse a generated dataset
+
+Add `output="data/run.zarr"` and `cache_key="experiment-v1"` to your
+`generate_dataset` call. The first call writes the store. A matching call
+reopens it before drawing trials or simulating samples. Concurrent calls for
+the same cache path wait for the writer. With `seed=None`, repeated calls
+reuse the first random realization.
+
+The cache checks the axes, sample count, exact case values, seed, sensor
+configuration, fields, storage dtype, builder names, and DynaResp version.
+Your key identifies the implementation of the builders, captured values, and
+any files or other inputs they read. Use a new key and output path when you
+change those inputs. A mismatch raises an error and preserves the store.
+To train on an existing store from this or an earlier release, open it directly.
+
+### Train from Zarr with PyTorch
+
+```python
+import dynaresp as dr
+from torch.utils.data import DataLoader
+
+dataset = dr.StructuralDataset.open("data/run.zarr")
+training = dataset.to_torch(inputs="signal", targets="temperature_C")
+loader = DataLoader(training, batch_size=32, shuffle=True, num_workers=2)
+for signal, temperature in loader:
+    # signal is (batch, sensor, time); temperature has one value per sample.
+    pass
+```
+
+Install `dynaresp[torch]` for this example. Select `Record.signal` and
+`Record.case_parameter` during generation to train on a sampled target.
+The loader reads the requested rows and fields, including out-of-order rows
+and the final partial batch. RAM usage includes active batches, decoded Zarr
+chunks, and any batches prefetched by workers. Use `num_workers=0` for one
+synchronous reader. On platforms using spawn, start multi-worker iteration
+inside an `if __name__ == "__main__"` block.
+
+### Inspect a sample
 
 ```python
 sample = dataset[0]
