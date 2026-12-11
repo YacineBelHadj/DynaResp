@@ -336,11 +336,12 @@ the Python interface.
 
 ## Tutorial notebooks
 
-The [Molab package exploration](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/25e33cea292cd6c7f0cdf2a4e384a1a1c8ae4f19/examples/molab/explore_dynaresp.py)
+The [Molab package exploration](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/ac4d4442991a0a986d261018fba37731eb644ba9/examples/molab/explore_dynaresp.py)
 lets you switch between MDOF and beam models, sample temperature and forcing,
-inspect signals, verify Zarr cache reuse, and measure PyTorch batch loading from
-disk. Select **Server** in Molab to run it. It starts with 64 records, lets you
-change the dataset and batch sizes, and contains no model training.
+inspect signals and mode shapes, verify Zarr cache reuse, and measure PyTorch
+batch loading from disk. Select **Server** in Molab to run it. It starts with
+64 records, lets you change the dataset and batch sizes, and contains no model
+training.
 
 The [notebook tutorial series](examples/notebooks/README.md) exercises the
 public workflow in five focused steps:

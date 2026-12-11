@@ -13,6 +13,8 @@ All notable changes to DynaResp are documented in this file.
 
 - Simplify the Molab notebook to package exploration, cache reuse, and batch
   loading measurements without model training.
+- Record and display natural frequencies and mode shapes in the Molab notebook,
+  using a finer beam position axis while retaining three response sensors.
 
 ## 0.6.0 - 2026-12-10
 
