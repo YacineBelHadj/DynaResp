@@ -120,10 +120,37 @@ and assembled from bending elements.
 
 ## Generate a dataset
 
+A **case** is one realization of the structural model and its excitation. Running
+that case produces sensor time histories and physical results. One case becomes
+one dataset record, containing only the fields selected in `record`.
+
+For example, `n_samples=64` means 64 simulation records. With three sensors and
+256 timestamps, each record's signal has shape `(3, 256)`, and the complete
+signal array has shape `(64, 3, 256)`. A timestamp, sensor, or vibration mode is
+not a separate case. Different cases can share the same parameter values.
+
+### How to define cases
+
+| Input | What you provide | How many cases? |
+| --- | --- | --- |
+| `make_case(trial)` | One function that samples conditions and returns `(system, load)`; the load can be a force matrix | Set `n_samples` |
+| `case_builder(rng)` | A function returning a sampled parameter mapping, plus separate system and load builders | Set `n_samples` |
+| `cases` | An explicit list or grid of parameter mappings, plus separate system and load builders | Inferred from the supplied cases |
+
+Choose one of these interfaces per generation call. All cases share the explicit
+`time` and `positions` axes and sensor layout. Keep recorded parameter names and
+array shapes consistent across the dataset.
+
 To define a sampled structural model and a force matrix together, pass
-`make_case(trial)` to `generate_dataset`. See the
+`make_case(trial)` to `generate_dataset` after installing `dynaresp[optuna]`.
+The trial supplies methods such as `suggest_float` to sample conditions; you
+write the functions that turn those conditions into structure and force.
+No optimization objective or model training is needed. See the
 [Optuna example](https://yacinebelhadj.github.io/DynaResp/guides/studies/#define-a-system-and-force-together-with-optuna)
 for a two-mass system with temperature-dependent stiffness and excitation.
+
+The following example uses `case_builder(rng)` to draw masses, stiffnesses,
+damping, and force RMS for each of 10,000 cases:
 
 ```python
 import numpy as np
@@ -232,7 +259,10 @@ sample using DynaResp's deterministic NumPy generator. `cases` and
 The system and load builders receive the same mutable dictionary in that order,
 so either can append numeric derived values that flow to later stages. Selecting
 `Record.case_parameter` stores those final values once and exposes them through
-`sample.target`.
+`sample.target`. With `make_case`, this selection stores the parameters suggested
+through the trial; local derived variables are not recorded automatically.
+`target` is a view of the recorded case parameters and does not imply a
+supervised-learning task.
 
 `record` is required and accepts typed leaf fields from `Record`. The family
 objects organize related leaves; for example, select
@@ -273,12 +303,22 @@ damaged = dr.Beam(
 )
 ```
 
-## Machine-learning views
+## Cache reuse and batch loading
 
 Run the generation call again with the same output path and cache key to
 reuse its completed dataset. Change the key and output path when you modify
-the builders or any external data they read. A training script can also open
-the store directly and iterate over PyTorch batches.
+the builders or any external data they read. Changed axes, recording selections,
+sample count, seed, sensors, or storage dtype require a new output path as well.
+
+The Molab notebook's **extra cases** value counts additional `make_case` calls
+during a second, identical generation request:
+
+- A fresh request for 64 records builds 64 cases and saves them to Zarr.
+- Repeating that request builds **0 extra cases** and reuses the saved records.
+- The dataset still contains 64 records. This check verifies cache reuse, not
+  physical accuracy; it does not add samples to the dataset.
+
+Another script can open the store directly and iterate over PyTorch batches.
 
 ```python
 from torch.utils.data import DataLoader
@@ -342,6 +382,47 @@ inspect signals and mode shapes, verify Zarr cache reuse, and measure PyTorch
 batch loading from disk. Select **Server** in Molab to run it. It starts with
 64 records, lets you change the dataset and batch sizes, and contains no model
 training.
+
+### Cases in the Molab notebook
+
+Choose **MDOF** or **Beam** to generate a population of that structure. The
+notebook starts with 64 cases and uses `time = np.arange(256) / 128.0`: 256
+timestamps sampled at 128 Hz. These axes and model settings are editable in
+the notebook code.
+
+| Setting | MDOF cases | Beam cases |
+| --- | --- | --- |
+| Structure | Three-story shear building: **3 DOFs**, one displacement per mass | Simply supported, 5 m steel beam; 10 elements and **4 retained modes** |
+| Base properties | Masses `[1000, 900, 800]` kg; story stiffnesses `[1e6, 8e5, 6e5]` N/m | Rectangular section `0.08 × 0.015` m; Young's modulus `210e9` Pa |
+| Damping ratio | `0.02` | `0.02` |
+| Spatial axis | DOF indices `[0, 1, 2]` | 41 positions from 0 to 5 m |
+| Response sensors | Accelerometers at DOFs `[0, 1, 2]` | Accelerometers at `[1.25, 2.5, 3.75]` m |
+| Applied force | Harmonic force on DOF `2` | Harmonic force at `3.75` m |
+| Force matrix per case | `(3, 256)` | `(41, 256)` |
+| Signal per case | `(3, 256)` | `(3, 256)` |
+| Mode shapes per case | `(3 modes, 3 positions)` | `(4 modes, 41 positions)` |
+| Natural frequencies per case | 3 values in Hz | 4 values in Hz |
+
+Each call to `make_case(trial)` samples temperature from 0–40 °C, force
+amplitude from 10–30 N, and force frequency from 2–20 Hz. Temperature sets
+`stiffness_scale = 1 - 0.002 * (temperature - 20)`. The MDOF case multiplies
+all story stiffnesses by this scale; the beam case multiplies Young's modulus
+by it. At 30 °C, for example, the scale is `0.98`. This is an editable example
+law, not a calibrated material relationship.
+
+Structural parameters stay constant during each case, while the applied force
+varies with time. This uniform stiffness scaling changes natural frequencies
+but leaves the mode shapes essentially unchanged, apart from numerical precision
+and sign. Changing the force changes the response, not the structure's natural
+frequencies or mode shapes.
+
+Use **Record to inspect** to view a case's sampled parameters, force and
+acceleration histories, natural frequencies, and mode shapes. They are saved
+under `.notebook-output/dynaresp/`, for example in
+`MDOF-64-explore-v2-modal.zarr`. Changing **Batch size** only changes how many
+records are read together; it does not create new cases.
+
+### Other notebooks
 
 The [notebook tutorial series](examples/notebooks/README.md) exercises the
 public workflow in five focused steps:
