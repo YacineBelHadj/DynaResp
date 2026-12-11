@@ -44,8 +44,8 @@ def _(mo):
     **Explore DynaResp**
 
     Build an MDOF system or beam, supply a force matrix, and inspect its
-    acceleration signals. Generate a small dataset, reuse the Zarr cache,
-    and measure how PyTorch loads batches from disk.
+    acceleration signals, natural frequencies, and mode shapes. Generate a small
+    dataset, reuse the Zarr cache, and measure how PyTorch loads batches from disk.
 
     Start with 64 records. Change the dataset size or batch size to explore
     loading time and tensor size. In Molab, select **Server** to run the cells.
@@ -75,13 +75,16 @@ def _(np, settings):
     # Define the axes yourself.
     time = np.arange(256, dtype=float) / 128.0
     positions = np.array([0.0, 1.0, 2.0])
+    sensor_positions = positions.copy()
     if system_kind == "Beam":
-        positions = np.array([1.25, 2.5, 3.75])  # metres along a 5 m beam
-    return n_samples, positions, system_kind, time
+        positions = np.linspace(0.0, 5.0, 41)  # metres; resolve all four modes
+        sensor_positions = np.array([1.25, 2.5, 3.75])
+    force_index = int(np.argmin(np.abs(positions - sensor_positions[-1])))
+    return force_index, n_samples, positions, sensor_positions, system_kind, time
 
 
 @app.cell
-def _(dr, np, positions, system_kind, time):
+def _(dr, force_index, np, positions, system_kind, time):
     case_calls = []
 
     def make_case(trial):
@@ -106,7 +109,7 @@ def _(dr, np, positions, system_kind, time):
                 damping_ratio=0.02,
             )
         force = np.zeros((len(positions), len(time)))
-        force[-1] = amplitude * np.sin(2 * np.pi * frequency * time)
+        force[force_index] = amplitude * np.sin(2 * np.pi * frequency * time)
         case_calls.append(trial.number)
         return model, force
 
@@ -114,11 +117,14 @@ def _(dr, np, positions, system_kind, time):
 
 
 @app.cell(hide_code=True)
-def _(mo, positions, system_kind, time):
+def _(force_index, mo, positions, sensor_positions, system_kind, time):
     _units = "DOF indices" if system_kind == "MDOF" else "metres"
     mo.md(
-        f"Time has **{len(time)} timestamps**. Positions are "
-        f"**{positions.tolist()} {_units}**. The force matrix has shape "
+        f"Time has **{len(time)} timestamps**. The spatial axis has "
+        f"**{len(positions)} positions**, from **{positions[0]:g}** to "
+        f"**{positions[-1]:g} {_units}**. Sensors are at "
+        f"**{sensor_positions.tolist()}** and the force acts at "
+        f"**{positions[force_index]:g}**. The force matrix has shape "
         f"**({len(positions)}, {len(time)})**, with positions in rows and time in columns. "
         "The temperature law and parameter ranges above are editable example assumptions."
     )
@@ -133,11 +139,12 @@ def _(
     np,
     perf_counter,
     positions,
+    sensor_positions,
     system_kind,
     time,
 ):
-    # Change this key after editing the axes, model, or force law.
-    example_version = "explore-v1"
+    # Use a new key and path when changing the model, axes, force law, or records.
+    example_version = "explore-v2-modal"
     output = (
         Path(".notebook-output/dynaresp")
         / f"{system_kind}-{n_samples}-{example_version}.zarr"
@@ -147,11 +154,15 @@ def _(
         "n_samples": n_samples,
         "time": time,
         "positions": positions,
-        "sensors": [dr.sensors.Accelerometer(position=float(p)) for p in positions],
+        "sensors": [
+            dr.sensors.Accelerometer(position=float(p)) for p in sensor_positions
+        ],
         "record": [
             dr.Record.signal,
             dr.Record.case_parameter,
             dr.Record.load.values,
+            dr.Record.modal_parameter.mode_shapes,
+            dr.Record.modal_parameter.frequencies_hz,
             dr.Record.time,
             dr.Record.positions,
         ],
@@ -212,16 +223,67 @@ def _(dataset, mo, sample_index):
 
 
 @app.cell(hide_code=True)
-def _(mo, plt, positions, sample):
+def _(force_index, mo, plt, sample, sensor_positions):
     _fig, _axes = plt.subplots(
         2, 1, figsize=(8, 4), sharex=True, constrained_layout=True
     )
-    _axes[0].plot(sample.time, sample.load["values"][-1], color="#5b69a5")
+    _axes[0].plot(sample.time, sample.load["values"][force_index], color="#5b69a5")
     _axes[0].set_ylabel("Force [N]")
-    for _i, _p in enumerate(positions):
+    for _i, _p in enumerate(sensor_positions):
         _axes[1].plot(sample.time, sample.signal[_i], label=f"Position {_p:g}")
     _axes[1].set(xlabel="Time [s]", ylabel="Acceleration [m/s²]")
     _axes[1].legend(fontsize=8, ncol=3)
+    mo.output.append(_fig)
+
+
+@app.cell
+def _(mo, sample):
+    mode_shapes = sample.modal["mode_shapes"]
+    frequencies_hz = sample.modal["frequencies_hz"]
+    mo.vstack(
+        [
+            mo.md(
+                f"**Modal results for this record** — mode shapes have shape "
+                f"**{mode_shapes.shape}**: `(mode, position)`. "
+                "These are the stored values evaluated at your spatial axis. "
+                "Their amplitudes describe relative motion, not response displacement."
+            ),
+            mo.ui.table(
+                [
+                    {"Mode": i + 1, "Natural frequency [Hz]": round(float(f), 4)}
+                    for i, f in enumerate(frequencies_hz)
+                ],
+                selection=None,
+                pagination=False,
+            ),
+        ]
+    )
+    return frequencies_hz, mode_shapes
+
+
+@app.cell(hide_code=True)
+def _(frequencies_hz, mo, mode_shapes, plt, positions, system_kind):
+    _rows = (len(frequencies_hz) + 1) // 2
+    _fig, _axes = plt.subplots(
+        _rows, 2, figsize=(8, 2.4 * _rows), squeeze=False, constrained_layout=True
+    )
+    for _i, _ax in enumerate(_axes.flat):
+        if _i >= len(frequencies_hz):
+            _ax.set_visible(False)
+            continue
+        _ax.plot(
+            positions,
+            mode_shapes[_i],
+            marker="o" if system_kind == "MDOF" else None,
+        )
+        _ax.axhline(0, color="gray", linewidth=0.6)
+        _ax.set(
+            title=f"Mode {_i + 1} — {frequencies_hz[_i]:.3f} Hz",
+            xlabel="DOF index" if system_kind == "MDOF" else "Position [m]",
+            ylabel="Mode-shape amplitude",
+        )
+        if system_kind == "MDOF":
+            _ax.set_xticks(positions)
     mo.output.append(_fig)
 
 
