@@ -58,6 +58,7 @@ nav:
       - Sensors: guides/sensors.md
       - Simulation results: guides/simulation.md
       - Dataset generation: guides/studies.md
+      - Agent skills: guides/agent-skills.md
   - Data and reproducibility:
       - Dataset schema: guides/schema.md
       - Reproducibility: guides/reproducibility.md

@@ -4,6 +4,16 @@ All notable changes to DynaResp are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Bundle portable agent skills for structural models, dataset generation, and
+  cached Zarr/PyTorch loading, with discovery and installation commands.
+
+### Changed
+
+- Simplify the Molab notebook to package exploration, cache reuse, and batch
+  loading measurements without model training.
+
 ## 0.6.0 - 2026-12-10
 
 ### Added
