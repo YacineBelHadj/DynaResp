@@ -6,7 +6,7 @@ mapping per realization; DynaResp runs the complete simulation and records only
 the result fields and case values you select.
 </p>
 
-Run the [interactive Molab example](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/main/examples/molab/stiffness_loss.py)
+Run the [interactive Molab example](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/e3da1b597195c1aabd51724dea8ee2f97e607717/examples/molab/stiffness_loss.py)
 to estimate local stiffness loss under varying temperature and excitation.
 It includes MDOF and beam options, cache verification, and PyTorch training from
 Zarr batches. Select **Server** in Molab to execute it.
