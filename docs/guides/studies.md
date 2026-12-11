@@ -6,7 +6,7 @@ mapping per realization; DynaResp runs the complete simulation and records only
 the result fields and case values you select.
 </p>
 
-Run the [interactive Molab example](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/codex/molab-use-case/examples/molab/explore_dynaresp.py)
+Run the [interactive Molab example](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/25e33cea292cd6c7f0cdf2a4e384a1a1c8ae4f19/examples/molab/explore_dynaresp.py)
 to explore MDOF and beam models under varying temperature and excitation.
 Inspect the axes, force matrix, and signals; verify cache reuse; and measure
 Zarr batch loading with PyTorch. It starts with 64 records and contains no model

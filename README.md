@@ -318,9 +318,25 @@ uv run --group docs mkdocs build --strict
 The generated `site/` directory is deployable to GitHub Pages. The included
 Pages workflow builds both Markdown pages and the notebook online.
 
+## Agent skills
+
+The package includes reusable skills for coding assistants: `dynaresp-models`,
+`dynaresp-datasets`, and `dynaresp-zarr`. They cover physical setup, condition
+sampling, cache reuse, and lazy batch loading.
+
+```bash
+python -m dynaresp.skills list
+python -m dynaresp.skills install .agents/skills
+```
+
+Choose the installation directory your agent uses for skill discovery. Pip
+installation alone does not activate skills, and the installer preserves local
+edits. See the [agent skills guide](docs/guides/agent-skills.md) for examples and
+the Python interface.
+
 ## Tutorial notebooks
 
-The [Molab package exploration](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/codex/molab-use-case/examples/molab/explore_dynaresp.py)
+The [Molab package exploration](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/25e33cea292cd6c7f0cdf2a4e384a1a1c8ae4f19/examples/molab/explore_dynaresp.py)
 lets you switch between MDOF and beam models, sample temperature and forcing,
 inspect signals, verify Zarr cache reuse, and measure PyTorch batch loading from
 disk. Select **Server** in Molab to run it. It starts with 64 records, lets you
