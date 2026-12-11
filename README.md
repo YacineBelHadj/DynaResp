@@ -320,6 +320,11 @@ Pages workflow builds both Markdown pages and the notebook online.
 
 ## Tutorial notebooks
 
+The [Molab stiffness-loss example](https://molab.marimo.io/github/YacineBelHadj/DynaResp/blob/main/examples/molab/stiffness_loss.py)
+lets you switch between MDOF and beam models, sample temperature and forcing,
+verify Zarr cache reuse, and train PyTorch from disk. Select **Server** in Molab
+to run it. The notebook declares its dependencies and uses 128 records initially.
+
 The [notebook tutorial series](examples/notebooks/README.md) exercises the
 public workflow in five focused steps:
 
